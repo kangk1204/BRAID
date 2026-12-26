@@ -148,7 +148,8 @@ class GtfWriter:
         sorted_transcripts = sorted(
             transcripts, key=lambda t: (t.chrom, t.start)
         )
-        with open(self.output_path, "w", encoding="utf-8") as fh:
+        from braid.atomic import atomic_open
+        with atomic_open(self.output_path, newline="") as fh:
             fh.write(
                 f"# GTF file produced by {self.source}\n"
             )
@@ -289,7 +290,8 @@ class Gff3Writer:
                 span.start = min(span.start, rec.start)
                 span.end = max(span.end, rec.end)
 
-        with open(self.output_path, "w", encoding="utf-8") as fh:
+        from braid.atomic import atomic_open
+        with atomic_open(self.output_path, newline="") as fh:
             fh.write("##gff-version 3\n")
             fh.write(f"# GFF3 file produced by {self.source}\n")
 
@@ -504,5 +506,5 @@ def compute_expression(
             rec.tpm = 0.0
         return
 
-    for rec, rate in zip(transcripts, rates):
+    for rec, rate in zip(transcripts, rates, strict=True):
         rec.tpm = (rate / total_rate) * 1.0e6

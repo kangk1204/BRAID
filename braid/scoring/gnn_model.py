@@ -351,11 +351,15 @@ class GNNScorer:
             logger.warning("PyTorch Geometric not available; cannot train GNN.")
             return float("nan")
 
+        labels = np.asarray(labels)
+        if (labels.shape != (len(graph_data_list),) or not len(labels)
+                or not np.isin(labels,[0,1]).all() or n_epochs < 1 or not 0 < lr < np.inf):
+            raise ValueError("Invalid GNN labels, sample count or optimizer configuration")
         torch.manual_seed(seed)
 
         # Convert to PyG Data objects
         data_list = []
-        for gd, label in zip(graph_data_list, labels):
+        for gd, label in zip(graph_data_list, labels, strict=True):
             data = Data(
                 x=torch.from_numpy(gd.node_features),
                 edge_index=torch.from_numpy(gd.edge_index),
@@ -365,17 +369,17 @@ class GNNScorer:
             )
             data_list.append(data)
 
-        self._model = GNNTranscriptScorer()
-        optimizer = torch.optim.Adam(self._model.parameters(), lr=lr)
+        model = GNNTranscriptScorer()
+        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
         criterion = nn.BCELoss()
 
-        self._model.train()
+        model.train()
         final_loss = 0.0
         for epoch in range(n_epochs):
             total_loss = 0.0
             for data in data_list:
                 optimizer.zero_grad()
-                pred = self._model(
+                pred = model(
                     data.x, data.edge_index, data.edge_attr, data.path_mask,
                 )
                 loss = criterion(pred, data.y.unsqueeze(-1))
@@ -384,7 +388,8 @@ class GNNScorer:
                 total_loss += loss.item()
             final_loss = total_loss / len(data_list)
 
-        self._model.eval()
+        model.eval()
+        self._model = model
         self._is_trained = True
         logger.info("Trained GNN scorer: final loss=%.4f", final_loss)
         return final_loss

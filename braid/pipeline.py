@@ -564,14 +564,14 @@ def _process_chromosome_worker(
                     for tc in boot_result.transcripts
                 ]
             except Exception as exc:
-                logger.debug("Bootstrap failed for locus: %s", exc)
+                logger.warning("Bootstrap failed for locus: %s", exc)
 
         if surviving_transcripts:
             gene_counter += 1
             gene_prefix = f"RSPG{chrom}.{gene_counter}"
             strand = graph.strand if graph.strand in ("+", "-") else "+"
             for tx_idx, (tx, score) in enumerate(
-                zip(surviving_transcripts, surviving_scores), start=1,
+                zip(surviving_transcripts, surviving_scores, strict=True), start=1,
             ):
                 exons = tx.exon_coords
                 if not exons:
@@ -886,6 +886,7 @@ class AssemblyPipeline:
         self._batch_processor: object | None = None
         self._diagnostics: DiagnosticsCollector | None = None
         self._diagnostics_finalized = False
+        self._run_lock = threading.Lock()
         if config.diagnostics_dir:
             self._diagnostics = DiagnosticsCollector(config.diagnostics_dir)
         self._setup_logging()
@@ -906,6 +907,26 @@ class AssemblyPipeline:
             RuntimeError: If the pipeline encounters an unrecoverable error
                 during assembly.
         """
+        if not self._run_lock.acquire(blocking=False):
+            raise RuntimeError("Concurrent run on the same AssemblyPipeline")
+        try:
+            from braid.atomic import protect_inputs
+            cfg = self._config
+            protect_inputs(cfg.output_path, [cfg.bam_path, cfg.reference_path])
+            if getattr(self,"_has_run",False):
+                self._stats = AssemblyStats()
+                self._diagnostics_finalized = False
+                self._diagnostics = (
+                    DiagnosticsCollector(cfg.diagnostics_dir) if cfg.diagnostics_dir else None
+                )
+                self._reference = self._bam_reader = self._scorer = self._graph_builder = None
+                self._transcript_filter = self._batch_processor = None
+            self._has_run = True
+            return self._run_once()
+        finally:
+            self._run_lock.release()
+
+    def _run_once(self) -> str:
         pipeline_start = time.perf_counter()
         cfg = self._config
 
@@ -1444,7 +1465,7 @@ class AssemblyPipeline:
                             for tc in boot_result.transcripts
                         ]
                     except Exception as exc:
-                        logger.debug("Bootstrap failed for locus: %s", exc)
+                        logger.warning("Bootstrap failed for locus: %s", exc)
 
                 gene_counter += 1
                 gene_prefix = f"RSPG{chrom}.{gene_counter}"
@@ -1521,6 +1542,9 @@ class AssemblyPipeline:
 
         all_records: list[TranscriptRecord] = []
 
+        by_chrom = {}
+        if len(set(chroms)) != len(chroms):
+            raise ValueError("Duplicate chromosome assignment")
         # Use the fork-safe 'spawn' start method to avoid issues with
         # pysam file handles across forked processes.
         ctx = multiprocessing.get_context("spawn")
@@ -1537,8 +1561,7 @@ class AssemblyPipeline:
             for future in as_completed(futures):
                 chrom = futures[future]
                 try:
-                    records = future.result()
-                    all_records.extend(records)
+                    by_chrom[chrom] = future.result()
                 except Exception:
                     logger.exception(
                         "Error processing chromosome %s", chrom,
@@ -1555,6 +1578,8 @@ class AssemblyPipeline:
                 f"Failed to process {len(failed_chroms)} chromosome(s): {failed}"
             )
 
+        for chrom in chroms:
+            all_records.extend(by_chrom[chrom])
         return all_records
 
     def _record_locus_diagnostics(self, record: LocusDiagnostics) -> None:
@@ -1660,7 +1685,7 @@ class AssemblyPipeline:
         records: list[TranscriptRecord] = []
         strand = graph.strand if graph.strand in ("+", "-") else "+"
 
-        for tx_idx, (tx, score) in enumerate(zip(transcripts, scores), start=1):
+        for tx_idx, (tx, score) in enumerate(zip(transcripts, scores, strict=True), start=1):
             exons = tx.exon_coords
             if not exons:
                 continue

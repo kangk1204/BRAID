@@ -6,10 +6,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 cd "$PROJECT_DIR"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 QKI_DIR="$BRAID_DATA_DIR/rtpcr_benchmark/qki"
 GTF="$BRAID_DATA_DIR/annotation/gencode.v38.nochr.gtf"
-RMATS_DIR=benchmarks/results/qki_rmats
+mkdir -p benchmarks/results/qki_rmats
+RMATS_DIR=$(mktemp -d "$PWD/benchmarks/results/qki_rmats/run.XXXXXXXX")
 RMATS_TMP=$RMATS_DIR/tmp
 OUTPUT_JSON=$QKI_DIR/qki_rmats_benchmark_results.json
 THREADS=${RMATS_THREADS:-8}
@@ -28,8 +30,11 @@ B2=$RMATS_DIR/b2.txt
 printf "%s,%s\n" "$CTRL1" "$CTRL2" > "$B1"
 printf "%s\n" "$KD1" > "$B2"
 
-if [ "${FORCE_RMATS:-0}" = "1" ] || { [ ! -f "$RMATS_DIR/SE.MATS.JC.txt" ] && [ ! -f "$RMATS_DIR/SE.MATS.JunctionCountOnly.txt" ]; }; then
-    rmats.py \
+for bam in "$CTRL1" "$CTRL2" "$KD1"; do
+    test -s "$bam"
+    samtools quickcheck -v "$bam"
+done
+rmats.py \
         --b1 "$B1" \
         --b2 "$B2" \
         --gtf "$GTF" \
@@ -41,12 +46,12 @@ if [ "${FORCE_RMATS:-0}" = "1" ] || { [ ! -f "$RMATS_DIR/SE.MATS.JC.txt" ] && [ 
         --libType fr-unstranded \
         --nthread "$THREADS" \
         --task both
-fi
+[[ -s "$RMATS_DIR/SE.MATS.JC.txt" || -s "$RMATS_DIR/SE.MATS.JunctionCountOnly.txt" ]]
 
 python3 benchmarks/qki_rmats_benchmark.py \
     --rmats-dir "$RMATS_DIR" \
     --qki-dir "$QKI_DIR" \
-    --output "$OUTPUT_JSON" \
+    --output "$RMATS_DIR/result.json" \
     --tolerance 50 \
     --min-overlap-fraction 0.5 \
     --min-total-count 1 \
@@ -56,4 +61,8 @@ python3 benchmarks/qki_rmats_benchmark.py \
     --seed 42
 
 echo ""
+test -s "$RMATS_DIR/result.json"
+temp=$(mktemp "$QKI_DIR/.result.XXXXXXXX")
+cp "$RMATS_DIR/result.json" "$temp"
+mv -- "$temp" "$OUTPUT_JSON"
 echo "Saved benchmark JSON to $OUTPUT_JSON"

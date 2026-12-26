@@ -142,6 +142,14 @@ def calibrate_event(
     sig_threshold: float = 0.05,
 ) -> dict[str, Any]:
     """Apply the BRAID calibrated interval + tier to one :class:`CallerEvent`."""
+    if not (0 <= sig_threshold <= 1 and 0 <= effect_cutoff < np.inf and -1 <= ev.dpsi <= 1):
+        raise ValueError(f"Invalid ΔPSI or thresholds for {ev.event_id}")
+    for name in ("fdr","pvalue","sampling_std","total_support"):
+        value = getattr(ev,name)
+        if value is not None and (
+            not 0 <= value < np.inf or (name in {"pvalue", "fdr"} and value > 1)
+        ):
+            raise ValueError(f"Invalid {name} for {ev.event_id}")
     et = _event_type_key(ev.event_type)
     clip = (-1.0, 1.0)
     # No read support (SUPPA2/MAJIQ) -> explicitly use the pooled global quantile, not

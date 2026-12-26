@@ -126,6 +126,11 @@ def _build_read_fragment_matrix(
         Binary matrix X of shape (n_reads, n_fragments).
     """
     n_reads = len(read_positions)
+    if (n_reads!=len(read_ends)
+            or (read_junction_starts is None)!=(read_junction_ends is None)
+            or (read_junction_starts is not None and (
+                len(read_junction_starts)!=n_reads or len(read_junction_ends)!=n_reads))):
+        raise ValueError("Mismatched read coordinates or per-read junction vectors")
     n_frags = len(fragments)
 
     if n_reads == 0 or n_frags == 0:
@@ -148,8 +153,8 @@ def _build_read_fragment_matrix(
 
     # For spliced reads: zero out fragments within introns
     if read_junction_starts is not None:
-        for i in range(min(n_reads, len(read_junction_starts))):
-            for js, je in zip(read_junction_starts[i], read_junction_ends[i]):
+        for i in range(n_reads):
+            for js, je in zip(read_junction_starts[i], read_junction_ends[i], strict=True):
                 intron_mask = (frag_starts >= js) & (frag_ends <= je)
                 X[i, intron_mask] = 0.0
 
@@ -507,7 +512,7 @@ def decompose_nmf(
     # relative abundance filtering: if there are more than K paths,
     # apply a stricter relative abundance cut to reduce to ~K.
     weighted_paths: list[tuple[list[int], float]] = []
-    for path, w in zip(all_paths, weights):
+    for path, w in zip(all_paths, weights, strict=True):
         if w >= config.min_transcript_coverage:
             weighted_paths.append((path, float(w)))
 

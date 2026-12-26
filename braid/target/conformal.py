@@ -2,14 +2,10 @@
 
 This module gives BRAID a *principled* alternative to the ad hoc, fit-to-target
 interval inflation used by the overdispersed Beta posterior. Split conformal
-prediction (and its Mondrian / support-stratified variant) produces prediction
-intervals with a **distribution-free, finite-sample marginal coverage
-guarantee**: given an exchangeable calibration set, a 1-alpha interval covers the
-true PSI with probability at least 1-alpha, regardless of whether the underlying
-posterior is well specified. This directly addresses the circularity of choosing
-a width schedule to hit nominal coverage on the same data, and -- to our
-knowledge -- conformal prediction has not previously been applied to RNA-seq
-splicing PSI estimation.
+prediction gives marginal coverage of at least 1-alpha when calibration
+and future scores are exchangeable and computed by the same fixed rule.
+It does not assert coverage for selected calls or arbitrary subpopulations.
+For differential prediction the endpoint is a reported RT-PCR measurement.
 
 Method (normalized split conformal):
     For each calibration event i with point estimate psi_hat_i, an uncertainty
@@ -22,7 +18,7 @@ Method (normalized split conformal):
 
 The Mondrian variant computes q_b separately within each support bin b, giving
 approximate bin-conditional coverage (sharper where the data warrant it) while
-preserving the finite-sample guarantee within each group of adequate size.
+requiring exchangeability within groups for a group-specific interpretation.
 
 References: Vovk et al., *Algorithmic Learning in a Random World* (2005);
 Lei et al., JASA (2018), "Distribution-Free Predictive Inference for Regression".
@@ -31,7 +27,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +68,8 @@ def nonconformity_scores(
     scale = np.asarray(scale, dtype=float)
     if not (estimates.shape == truth.shape == scale.shape):
         raise ValueError("estimates, truth, and scale must have the same shape")
+    if np.any(scale < 0):
+        raise ValueError("Uncertainty scale must be nonnegative")
     safe_scale = np.maximum(scale, _EPS)
     return np.abs(truth - estimates) / safe_scale
 
@@ -119,7 +116,11 @@ def split_conformal_intervals(
     q = conformal_quantile(scores, alpha)
     raw_test_estimates = np.asarray(test_estimates, dtype=float)
     raw_test_scale = np.asarray(test_scale, dtype=float)
-    invalid_test = ~np.isfinite(raw_test_estimates) | ~np.isfinite(raw_test_scale)
+    if raw_test_estimates.shape != raw_test_scale.shape:
+        raise ValueError("test_estimates and test_scale must have the same shape")
+    invalid_test = (
+        ~np.isfinite(raw_test_estimates) | ~np.isfinite(raw_test_scale) | (raw_test_scale < 0)
+    )
     # ``np.maximum(nan, _EPS)`` remains NaN, so explicitly route undefined
     # deployment uncertainty to an infinite half-width. The clipped result is
     # the conservative full interval instead of a malformed ``(nan, nan)``.
@@ -127,7 +128,7 @@ def split_conformal_intervals(
         np.isfinite(raw_test_scale), np.maximum(raw_test_scale, _EPS), np.inf,
     )
     test_estimates = np.where(np.isfinite(raw_test_estimates), raw_test_estimates, 0.0)
-    half = q * test_scale
+    half = q * np.where(invalid_test,1.0,test_scale)
     low = np.clip(test_estimates - half, clip[0], clip[1])
     high = np.clip(test_estimates + half, clip[0], clip[1])
     low = np.where(invalid_test, clip[0], low)
@@ -208,7 +209,11 @@ def mondrian_conformal_intervals(
     cal_bins = np.asarray(cal_bins, dtype=object)
     raw_test_estimates = np.asarray(test_estimates, dtype=float)
     raw_test_scale = np.asarray(test_scale, dtype=float)
-    invalid_test = ~np.isfinite(raw_test_estimates) | ~np.isfinite(raw_test_scale)
+    if raw_test_estimates.shape != raw_test_scale.shape:
+        raise ValueError("test_estimates and test_scale must have the same shape")
+    invalid_test = (
+        ~np.isfinite(raw_test_estimates) | ~np.isfinite(raw_test_scale) | (raw_test_scale < 0)
+    )
     # ``np.maximum(nan, _EPS)`` remains NaN, so explicitly route undefined
     # deployment uncertainty to an infinite half-width. The clipped result is
     # the conservative full interval instead of a malformed ``(nan, nan)``.
@@ -247,7 +252,7 @@ def mondrian_conformal_intervals(
         q_b = q_by_bin.get(str(b), global_q)
         if not np.isfinite(q_b) and fallback_to_global:
             q_b = global_q
-        half = q_b * test_scale[i]
+        half = q_b * (1.0 if invalid_test[i] else test_scale[i])
         low[i] = np.clip(test_estimates[i] - half, clip[0], clip[1])
         high[i] = np.clip(test_estimates[i] + half, clip[0], clip[1])
         if invalid_test[i]:
@@ -349,22 +354,20 @@ class ConformalCalibrator:
         only when present with a finite quantile, so sparse groups fall through to the
         next coarser level and ``event_type=None`` reproduces support-only Mondrian.
 
-        This fixes the prior short-circuit in which an ``event_type`` hit returned
-        immediately and never consulted the support bin, which made any 2-D
-        (event-type x support) scheme impossible.
+        For absolute ΔPSI the selected width may only widen the pooled band.
+        Sparse strata therefore cannot shrink the finite-sample marginal band.
+        This does not imply conditional coverage within any stratum.
         """
         label = str(assign_support_bins(np.array([total_support]), self.bin_edges)[0])
+        candidates = []
         if event_type is not None:
-            qg = self.q_by_group.get(f"{event_type}|{label}")
-            if qg is not None and np.isfinite(qg):
-                return float(qg)
-            qt = self.q_by_event_type.get(event_type)
-            if qt is not None and np.isfinite(qt):
-                return float(qt)
-        q = self.q_by_bin.get(label)
-        if q is None or not np.isfinite(q):
-            return self.q_global
-        return q
+            candidates.extend((self.q_by_group.get(f"{event_type}|{label}"),
+                               self.q_by_event_type.get(event_type)))
+        candidates.append(self.q_by_bin.get(label))
+        for q in candidates:
+            if q is not None and np.isfinite(q):
+                return max(self.q_global, q) if self.scale_kind == "absolute_dpsi" else q
+        return self.q_global
 
     def interval(
         self,
@@ -388,13 +391,13 @@ class ConformalCalibrator:
         q = self.q_global if force_global else self.q_for(total_support, event_type)
         s = float(sigma)
         p = float(psi_hat)
-        if not np.isfinite(q) or not np.isfinite(s) or not np.isfinite(p):
+        if not np.isfinite(q) or not np.isfinite(s) or s<0 or not np.isfinite(p):
             # Unbounded quantile (too few calibration points) or undefined spread:
             # fall back to the conservative full clip range rather than letting an
             # inf/NaN half-width propagate. (max(nan, 0.0) returns nan, so the
             # NaN-sigma case must be handled explicitly.)
             return float(clip[0]), float(clip[1])
-        half = q * max(s, 0.0)
+        half = q * max(s, _EPS)
         low = min(max(p - half, clip[0]), clip[1])
         high = min(max(p + half, clip[0]), clip[1])
         return float(low), float(high)
@@ -418,10 +421,8 @@ class ConformalCalibrator:
 
             half = sqrt(q**2 + (z * sampling_std)**2)
 
-        At fit-depth ``sampling_std`` is negligible so this reduces to ``+/- q``;
-        on lower-depth deployment data the sampling term grows and keeps coverage at
-        nominal **without a refit** (verified by binomial-thinning subsampling:
-        full-depth 0.95 -> 0.05x depth 0.92, vs 0.89 for the plain ``+/- q``).
+        This heuristic cannot narrow a band at a fixed center. It does not
+        establish coverage after a change in depth, estimator or population.
         Intended for the differential ΔPSI calibrator (``scale_kind ==
         "absolute_dpsi"``); ``q`` is an absolute half-width there, not a multiplier.
         ``event_type`` selects a type-specific quantile when available (see
@@ -431,7 +432,7 @@ class ConformalCalibrator:
         p = float(psi_hat)
         if (
             not np.isfinite(q)
-            or not np.isfinite(float(sampling_std))
+            or not np.isfinite(float(sampling_std)) or float(sampling_std)<0 or not 0<z<np.inf
             or not np.isfinite(p)
         ):
             return float(clip[0]), float(clip[1])
@@ -476,7 +477,7 @@ class ConformalCalibrator:
         named_q += [(f"q_by_event_type[{k}]", v) for k, v in q_by_event_type.items()]
         named_q += [(f"q_by_group[{k}]", v) for k, v in q_by_group.items()]
         for name, q in named_q:
-            if q is not None and np.isfinite(q) and q < 0:
+            if q is not None and q < 0:
                 raise ValueError(
                     f"conformal calibrator has a negative quantile {name}={q}; q values "
                     "must be >= 0 (a negative half-width inverts the interval)"
@@ -538,7 +539,9 @@ class ConformalCalibrator:
         )
 
     def to_json(self, path: str | Path) -> None:
-        Path(path).write_text(json.dumps(self.to_dict(), indent=2))
+        from braid.atomic import atomic_open
+        with atomic_open(path,newline="") as out:
+            out.write(json.dumps(self.to_dict(), indent=2))
 
     # A fitted calibrator JSON is a few KB (per-bin quantiles); 10 MB is orders of
     # magnitude of headroom. The cap bounds memory before the whole file is read into
@@ -651,7 +654,6 @@ _DEFAULT_ARTIFACT = "default_psi_conformal.json"
 _DIFFERENTIAL_ARTIFACT = "differential_dpsi_conformal.json"
 
 
-@lru_cache(maxsize=1)
 def load_default_conformal_calibrator() -> ConformalCalibrator:
     """Load the packaged default conformal calibrator shipped with BRAID.
 
@@ -665,22 +667,15 @@ def load_default_conformal_calibrator() -> ConformalCalibrator:
         return ConformalCalibrator.from_dict(json.load(fh))
 
 
-@lru_cache(maxsize=1)
 def load_differential_conformal_calibrator() -> ConformalCalibrator:
     """Load the packaged differential-ΔPSI conformal calibrator.
 
     This calibrator has ``scale_kind == "absolute_dpsi"``: its per-support-bin
     quantiles are absolute ΔPSI half-widths, fit on real RT-PCR residuals (TRA2 +
-    circadian). The benchmark forms the interval as
-    ``calibrator.interval(dpsi_mean, sigma=1.0, total_support, clip=(-1.0, 1.0))`` so
-    the half-width is q itself (not q*std); the production ``braid differential`` path
-    instead calls ``robust_interval(dpsi_mean, dpsi_std, total_support,
-    event_type=...)``, which adds the sampling term in quadrature and honours any
-    event-type/composite quantile through the ``q_for`` cascade. The shipped artifact
-    carries only support-bin quantiles (its RT-PCR calibration set is cassette-exon
-    only), so event_type currently cascades to the support bin; a refit calibrator with
-    event-type quantiles would take effect without any code change. On real data this
-    reaches nominal ΔPSI coverage where the Beta posterior and betAS under-cover.
+    circadian, n=126 quantitative targets). The article evaluates held-out
+    pooled residual quantiles. The CLI uses a separate fitted artifact with a
+    pooled minimum and adds a sampling term in quadrature. Transfer to a new
+    study, a different estimator or a selected subset is empirical.
     Raises ``FileNotFoundError`` if the package data is missing.
     """
     from importlib.resources import files

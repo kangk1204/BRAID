@@ -175,7 +175,7 @@ def write_fastq(
         Number of reads written.
     """
     with open(output_path, "w") as fh:
-        for h, s, q in zip(headers, sequences, qualities):
+        for h, s, q in zip(headers, sequences, qualities, strict=True):
             fh.write(f"{h}\n{s}\n+\n{q}\n")
     return len(headers)
 

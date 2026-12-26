@@ -17,7 +17,6 @@ import json
 import logging
 import os
 import random
-import resource
 import shutil
 import subprocess
 import sys
@@ -27,7 +26,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
-import pysam
+if __package__ in (None, ""):
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from braid._optional import pysam
+from braid.atomic import stage_files, atomic_open
 
 logger = logging.getLogger(__name__)
 
@@ -432,7 +434,7 @@ class SyntheticDataGenerator:
         try:
             read_counter = 0
             with pysam.AlignmentFile(unsorted_bam, "wb", header=header) as out:
-                for tx, count in zip(all_transcripts, read_counts):
+                for tx, count in zip(all_transcripts, read_counts, strict=True):
                     reads = self._generate_reads_for_transcript(
                         tx, count, read_length, read_counter,
                     )
@@ -594,7 +596,7 @@ class SyntheticDataGenerator:
 
 def _parse_gtf_transcripts(
     gtf_path: str,
-) -> dict[str, list[tuple[int, int]]]:
+) -> dict[tuple[str,str,str], list[tuple[int, int]]]:
     """Parse a GTF file and return transcript exon structures.
 
     Reads exon features from the GTF, groups them by transcript_id, and
@@ -607,7 +609,7 @@ def _parse_gtf_transcripts(
     Returns:
         Dictionary mapping transcript IDs to sorted exon coordinate lists.
     """
-    transcripts: dict[str, list[tuple[int, int]]] = {}
+    transcripts: dict[tuple[str,str,str], list[tuple[int, int]]] = {}
 
     with open(gtf_path, encoding="utf-8") as fh:
         for line in fh:
@@ -617,7 +619,7 @@ def _parse_gtf_transcripts(
 
             parts = line.split("\t")
             if len(parts) < 9:
-                continue
+                raise ValueError(f"Incomplete GTF row in {gtf_path}")
 
             feature = parts[2]
             if feature != "exon":
@@ -630,17 +632,15 @@ def _parse_gtf_transcripts(
             # Parse transcript_id from attributes
             attrs = parts[8]
             tx_id = _extract_attribute(attrs, "transcript_id")
-            if tx_id is None:
-                continue
+            if not tx_id or not parts[0] or parts[6] not in ("+","-",".") or not 0<=start<end:
+                raise ValueError(f"Missing transcript ID or invalid GTF locus in {gtf_path}")
+            key = (parts[0],parts[6],tx_id)
+            transcripts.setdefault(key,[]).append((start,end))
 
-            if tx_id not in transcripts:
-                transcripts[tx_id] = []
-            transcripts[tx_id].append((start, end))
-
-    # Sort exons within each transcript
-    for tx_id in transcripts:
-        transcripts[tx_id].sort()
-
+    for key, exons in transcripts.items():
+        transcripts[key]=sorted(set(exons))
+        if any(a[1]>=b[0] for a,b in zip(transcripts[key],transcripts[key][1:])):
+            raise ValueError(f"Overlapping exons or zero-length intron for {key}")
     return transcripts
 
 
@@ -666,7 +666,7 @@ def resolve_assembled_annotation_path(output_path: str | Path) -> Path:
         preferred = [child for child in candidates if child.stem != "summary"]
         if len(preferred) == 1:
             return preferred[0]
-        return preferred[0] if preferred else candidates[0]
+        raise ValueError(f"Ambiguous annotation output in {path}")
     return path
 
 
@@ -683,7 +683,7 @@ def _extract_attribute(attrs: str, key: str) -> str | None:
     """
     for item in attrs.split(";"):
         item = item.strip()
-        if item.startswith(key):
+        if item and item.split(None,1)[0] == key:
             parts = item.split('"')
             if len(parts) >= 2:
                 return parts[1]
@@ -740,21 +740,19 @@ class BenchmarkRunner:
         ]
 
         logger.info("Running BRAID: %s", " ".join(cmd))
-        elapsed, peak_mb = self._run_command(cmd)
-        logger.info(
-            "BRAID completed: %.2f s, %.1f MB peak", elapsed, peak_mb,
-        )
+        return self._run_annotation(cmd,Path(gtf_path))
 
-        # Verify output exists; if CLI run failed, create a minimal output
-        if not os.path.exists(gtf_path):
-            logger.warning(
-                "BRAID did not produce output; creating empty GTF."
-            )
-            with open(gtf_path, "w", encoding="utf-8") as fh:
-                fh.write("# BRAID - no output\n")
-
-        resolved_gtf_path = resolve_assembled_annotation_path(gtf_path)
-        return str(resolved_gtf_path), elapsed, peak_mb
+    def _run_annotation(self, cmd, target):
+        with stage_files(target.parent) as stage:
+            work = stage/target.name
+            args=list(cmd)
+            args[args.index("-o")+1]=str(work)
+            elapsed,peak_mb=self._run_command(args)
+            made=resolve_assembled_annotation_path(work)
+            if not made.is_file() or made.stat().st_size==0:
+                raise RuntimeError(f"No fresh annotation produced by {args[0]}")
+            resolved=target.parent/made.relative_to(stage)
+        return str(resolved),elapsed,peak_mb
 
     def run_scallop(
         self, bam_path: str, reference_path: str
@@ -786,16 +784,7 @@ class BenchmarkRunner:
         ]
 
         logger.info("Running Scallop2: %s", " ".join(cmd))
-        elapsed, peak_mb = self._run_command(cmd)
-        logger.info(
-            "Scallop2 completed: %.2f s, %.1f MB peak", elapsed, peak_mb,
-        )
-
-        if not os.path.exists(gtf_path):
-            logger.warning("Scallop2 did not produce output.")
-            return None
-
-        return gtf_path, elapsed, peak_mb
+        return self._run_annotation(cmd,Path(gtf_path))
 
     def evaluate_gtf(
         self, predicted_gtf: str, truth_gtf: str
@@ -824,50 +813,37 @@ class BenchmarkRunner:
         # ------------------------------------------------------------------
         # Transcript-level (exact intron chain match)
         # ------------------------------------------------------------------
-        true_intron_chains = self._get_intron_chains(true_tx)
-        pred_intron_chains = self._get_intron_chains(pred_tx)
+        def units(tx):
+            chains, junctions, exons = set(),set(),set()
+            for (chrom,strand,_), spans in tx.items():
+                locus=(chrom,strand)
+                chain=tuple((x[1],y[0]) for x,y in zip(spans,spans[1:]))
+                # Empty intron chains carry no identity: retain the exon itself.
+                chains.add((locus,"spliced",chain) if chain else (locus,"single",spans[0]))
+                junctions.update((locus,j) for j in chain)
+                exons.update((locus,e) for e in spans)
+            return chains,junctions,exons
 
-        true_chain_set = set(true_intron_chains.values())
-        pred_chain_set = set(pred_intron_chains.values())
+        def fraction(a,b):
+            return len(a & b)/len(a) if a else 0.0
 
-        matched_true = sum(1 for c in true_chain_set if c in pred_chain_set)
-        matched_pred = sum(1 for c in pred_chain_set if c in true_chain_set)
-
-        if true_chain_set:
-            metrics.transcript_sensitivity = matched_true / len(true_chain_set)
-        if pred_chain_set:
-            metrics.transcript_precision = matched_pred / len(pred_chain_set)
-
-        # ------------------------------------------------------------------
-        # Exon-level (50% reciprocal overlap)
-        # ------------------------------------------------------------------
-        true_exons = self._collect_all_exons(true_tx)
-        pred_exons = self._collect_all_exons(pred_tx)
-
-        exon_sn, exon_pr = self._compute_overlap_metrics(
-            true_exons, pred_exons, min_reciprocal_overlap=0.5,
-        )
-        metrics.exon_sensitivity = exon_sn
-        metrics.exon_precision = exon_pr
-
-        # ------------------------------------------------------------------
-        # Intron-level (exact donor-acceptor match)
-        # ------------------------------------------------------------------
-        true_introns = self._collect_all_introns(true_tx)
-        pred_introns = self._collect_all_introns(pred_tx)
-
-        true_intron_set = set(true_introns)
-        pred_intron_set = set(pred_introns)
-
-        if true_intron_set:
-            metrics.intron_sensitivity = len(
-                true_intron_set & pred_intron_set
-            ) / len(true_intron_set)
-        if pred_intron_set:
-            metrics.intron_precision = len(
-                true_intron_set & pred_intron_set
-            ) / len(pred_intron_set)
-
+        t,j,e = units(true_tx)
+        p,k,f = units(pred_tx)
+        metrics.transcript_sensitivity,metrics.transcript_precision=fraction(t,p),fraction(p,t)
+        metrics.intron_sensitivity,metrics.intron_precision=fraction(j,k),fraction(k,j)
+        def grouped(spans):
+            result={}
+            for key,span in spans:
+                result.setdefault(key,[]).append(span)
+            return result
+        a,b=grouped(e),grouped(f)
+        nt=npred=0
+        for key in a.keys() & b.keys():
+            sn,pr=self._compute_overlap_metrics(a[key],b[key],.5)
+            nt+=round(sn*len(a[key]))
+            npred+=round(pr*len(b[key]))
+        metrics.exon_sensitivity=nt/len(e) if e else 0.
+        metrics.exon_precision=npred/len(f) if f else 0.
         return asdict(metrics)
 
     def run_all(self) -> dict:
@@ -923,7 +899,7 @@ class BenchmarkRunner:
 
         # Save results JSON
         results_path = str(self._out_dir / "results.json")
-        with open(results_path, "w", encoding="utf-8") as fh:
+        with atomic_open(results_path) as fh:
             json.dump(results, fh, indent=2, default=str)
         logger.info("Results saved to %s", results_path)
 
@@ -947,106 +923,37 @@ class BenchmarkRunner:
         """
         start_time = time.perf_counter()
 
-        # Record memory before
-        usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
-
-        try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=3600,
-            )
-            if result.returncode != 0:
-                logger.warning(
-                    "Command exited with code %d: %s\nstderr: %s",
-                    result.returncode,
-                    " ".join(cmd),
-                    result.stderr[:2000] if result.stderr else "(none)",
-                )
-        except subprocess.TimeoutExpired:
-            logger.error("Command timed out after 3600s: %s", " ".join(cmd))
-        except FileNotFoundError:
-            logger.error("Command not found: %s", cmd[0])
-
-        elapsed = time.perf_counter() - start_time
-
-        # Peak memory from resource usage (children)
-        usage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
-        # ru_maxrss is in kilobytes on Linux
-        peak_kb = usage_after.ru_maxrss - usage_before.ru_maxrss
-        peak_mb = max(0.0, peak_kb / 1024.0)
-
-        return elapsed, peak_mb
-
-    @staticmethod
-    def _get_intron_chains(
-        transcripts: dict[str, list[tuple[int, int]]],
-    ) -> dict[str, tuple[tuple[int, int], ...]]:
-        """Extract intron chains from transcript exon structures.
-
-        An intron chain is the tuple of (donor, acceptor) pairs derived from
-        consecutive exon boundaries. Single-exon transcripts have an empty
-        chain.
-
-        Args:
-            transcripts: Mapping from transcript ID to sorted exon list.
-
-        Returns:
-            Mapping from transcript ID to intron chain tuple.
-        """
-        chains: dict[str, tuple[tuple[int, int], ...]] = {}
-        for tx_id, exons in transcripts.items():
-            if len(exons) < 2:
-                chains[tx_id] = ()
-                continue
-            introns = []
-            for i in range(len(exons) - 1):
-                donor = exons[i][1]
-                acceptor = exons[i + 1][0]
-                introns.append((donor, acceptor))
-            chains[tx_id] = tuple(introns)
-        return chains
-
-    @staticmethod
-    def _collect_all_exons(
-        transcripts: dict[str, list[tuple[int, int]]],
-    ) -> list[tuple[int, int]]:
-        """Collect all unique exon intervals across transcripts.
-
-        Args:
-            transcripts: Mapping from transcript ID to sorted exon list.
-
-        Returns:
-            Sorted list of unique (start, end) exon intervals.
-        """
-        exon_set: set[tuple[int, int]] = set()
-        for exons in transcripts.values():
-            for exon in exons:
-                exon_set.add(exon)
-        return sorted(exon_set)
-
-    @staticmethod
-    def _collect_all_introns(
-        transcripts: dict[str, list[tuple[int, int]]],
-    ) -> list[tuple[int, int]]:
-        """Collect all unique intron intervals across transcripts.
-
-        Args:
-            transcripts: Mapping from transcript ID to sorted exon list.
-
-        Returns:
-            Sorted list of unique (donor, acceptor) intron intervals.
-        """
-        intron_set: set[tuple[int, int]] = set()
-        for exons in transcripts.values():
-            if len(exons) < 2:
-                continue
-            for i in range(len(exons) - 1):
-                donor = exons[i][1]
-                acceptor = exons[i + 1][0]
-                intron_set.add((donor, acceptor))
-        return sorted(intron_set)
+        # Process-specific sampled RSS, never subtract two lifetime maxima.
+        import psutil
+        peak=0
+        with tempfile.TemporaryFile() as stderr:
+            with subprocess.Popen(cmd,stdout=subprocess.DEVNULL,stderr=stderr) as child:
+                try:
+                    monitor=psutil.Process(child.pid)
+                except psutil.NoSuchProcess:
+                    monitor=None
+                while child.poll() is None:
+                    if time.perf_counter()-start_time>3600:
+                        child.kill()
+                        child.wait()
+                        raise TimeoutError(f"Benchmark timed out: {cmd[0]}")
+                    try:
+                        if monitor:
+                            mem=monitor.memory_info().rss
+                            for sub in monitor.children(recursive=True):
+                                try:
+                                    mem+=sub.memory_info().rss
+                                except psutil.NoSuchProcess:
+                                    continue
+                            peak=max(peak,mem)
+                    except psutil.NoSuchProcess:
+                        pass
+                    time.sleep(.02)
+                if child.returncode:
+                    stderr.seek(0)
+                    detail=stderr.read(2000).decode("utf-8","replace")
+                    raise RuntimeError(f"Command {cmd[0]} failed ({child.returncode}): {detail}")
+        return time.perf_counter()-start_time,peak/1048576
 
     @staticmethod
     def _compute_overlap_metrics(

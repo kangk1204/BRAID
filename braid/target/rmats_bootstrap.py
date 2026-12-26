@@ -181,6 +181,20 @@ def _parse_float_na(value: str | None) -> float:
     return parsed if np.isfinite(parsed) else float("nan")
 
 
+def _checked_value(value, name, low, high, *, strict=True):
+    text = _strip_quotes(value or "")
+    if text.upper() in ("", "NA", "NAN", "NULL"):
+        return float("nan")
+    n = _parse_float_na(text)
+    if not np.isfinite(n) or not low <= n <= high:
+        msg = f"Invalid {name} value {text!r}"
+        if strict:
+            raise ValueError(msg)
+        logger.warning("%s, marking as unavailable", msg)
+        return float("nan")
+    return n
+
+
 def _select_gene(fields: list[str], cols: dict[str, int]) -> str:
     """Prefer gene symbols for downstream target matching when available."""
     gene_symbol = _get_field(fields, cols, "geneSymbol")
@@ -344,6 +358,9 @@ def parse_rmats_output(
     if event_types is None:
         event_types = list(DEFAULT_RMATS_EVENT_TYPES)
 
+    if min_total_count < 0:
+        raise ValueError("min_total_count must be nonnegative")
+    seen = set()
     events: list[RmatsEvent] = []
     skipped = 0
 
@@ -352,7 +369,7 @@ def parse_rmats_output(
         if fname is None:
             continue
 
-        with open(fname) as f:
+        with open(fname, encoding="utf-8-sig") as f:
             header = f.readline().rstrip("\r\n").split("\t")
 
             # Column indices
@@ -386,6 +403,22 @@ def parse_rmats_output(
                     f"zero counts. Header columns present: {sorted(cols)}."
                 )
 
+            duplicates = {k for k in cols if header.count(k) > (2 if k == "ID" else 1)}
+            if duplicates:
+                raise ValueError(f"Duplicate columns in {fname}: {sorted(duplicates)}")
+            id_cols = [j for j, key in enumerate(header) if key == "ID"]
+            locations = {
+                "A3SS": ("longExonStart_0base", "longExonEnd"),
+                "A5SS": ("longExonStart_0base", "longExonEnd"),
+                "MXE": ("1stExonStart_0base", "1stExonEnd"),
+                "RI": ("riExonStart_0base", "riExonEnd"),
+            }
+            start_col, end_col = locations.get(et, ("exonStart_0base", "exonEnd"))
+            if start_col not in cols and end_col not in cols:
+                start_col, end_col = "exonStart_0base", "exonEnd"
+            if not {"chr", "strand", start_col, end_col}.issubset(cols):
+                raise ValueError(f"Missing coordinate or strand column in {fname}")
+            expected_pairs = None
             for line_no, line in enumerate(f, start=2):
                 fields = line.rstrip("\r\n").split("\t")
                 if len(fields) < len(header):
@@ -404,8 +437,13 @@ def parse_rmats_output(
 
                 gene = ""
                 try:
-                    chrom = fields[cols.get("chr", 3)]
-                    strand = fields[cols.get("strand", 4)]
+                    if len(fields) != len(header):
+                        raise ValueError("Unexpected extra columns")
+                    if len(id_cols) == 2 and fields[id_cols[0]] != fields[id_cols[1]]:
+                        raise ValueError("Conflicting rMATS ID columns")
+                    chrom, strand = fields[cols["chr"]], fields[cols["strand"]]
+                    if not chrom.strip() or strand not in {"+", "-"}:
+                        raise ValueError("Invalid chromosome or strand")
                     gene = _select_gene(fields, cols)
 
                     # Junction counts (per group)
@@ -413,34 +451,65 @@ def parse_rmats_output(
                     exc_1_parts = _parse_count_vector(_get_field(fields, cols, "SJC_SAMPLE_1"))
                     inc_2_parts = _parse_count_vector(_get_field(fields, cols, "IJC_SAMPLE_2"))
                     exc_2_parts = _parse_count_vector(_get_field(fields, cols, "SJC_SAMPLE_2"))
+                    pairs = ((inc_1_parts, exc_1_parts), (inc_2_parts, exc_2_parts))
+                    for group, (inc, exc) in enumerate(pairs, 1):
+                        if bool(inc) != bool(exc):
+                            raise ValueError(f"Missing count vector for sample_{group}")
+                        if len(inc) != len(exc):
+                            msg = f"Unequal IJC/SJC replicate counts for sample_{group}"
+                            if strict:
+                                raise ValueError(msg)
+                            logger.warning("%s line %d: %s, pooled sums only", fname, line_no, msg)
+                        if strict:
+                            for kind in ("IJC", "SJC"):
+                                v = fields[cols[f"{kind}_SAMPLE_{group}"]]
+                                if v and any(
+                                    _strip_quotes(t).upper() in ("", "NA") for t in v.split(",")
+                                ):
+                                    raise ValueError(f"Incomplete {kind} vector for sample_{group}")
+                    lengths = (len(inc_1_parts), len(inc_2_parts))
+                    if strict and expected_pairs is not None and lengths != expected_pairs:
+                        raise ValueError("Inconsistent replicate count across rows")
+                    expected_pairs = lengths
                     inc_1 = sum(inc_1_parts)
                     exc_1 = sum(exc_1_parts)
                     inc_2 = sum(inc_2_parts)
                     exc_2 = sum(exc_2_parts)
                     total_count = inc_1 + exc_1 + inc_2 + exc_2
 
-                    if total_count < min_total_count:
+                    if not strict and total_count < min_total_count:
                         continue
 
-                    # PSI
-                    psi_1 = _parse_inc_level_mean(_get_field(fields, cols, "IncLevel1"))
-                    psi_2 = _parse_inc_level_mean(_get_field(fields, cols, "IncLevel2"))
+                    def number(key, lower, upper, fields=fields, cols=cols):
+                        return _checked_value(
+                            _get_field(fields, cols, key), key, lower, upper, strict=strict
+                        )
 
-                    # FDR and dPSI (NA-tolerant: keep the event, mark as NaN so
-                    # it still receives a CI; tier logic guards on np.isfinite).
-                    fdr = _parse_float_na(_get_field(fields, cols, "FDR"))
-                    dpsi = _parse_float_na(_get_field(fields, cols, "IncLevelDifference"))
-
-                    # Effective isoform lengths for molecular-PSI normalization
-                    # (absent/NA -> 1.0/1.0 == identity, no normalization).
-                    inc_fl = _parse_float_na(_get_field(fields, cols, "IncFormLen"))
-                    skip_fl = _parse_float_na(_get_field(fields, cols, "SkipFormLen"))
-                    inc_fl = inc_fl if np.isfinite(inc_fl) and inc_fl > 0 else 1.0
-                    skip_fl = skip_fl if np.isfinite(skip_fl) and skip_fl > 0 else 1.0
-
-                    # Exon coordinates
-                    es = int(fields[cols.get("exonStart_0base", 5)])
-                    ee = int(fields[cols.get("exonEnd", 6)])
+                    levels = []
+                    for name in ("IncLevel1", "IncLevel2"):
+                        raw = _get_field(fields, cols, name) or ""
+                        vals = [
+                            _checked_value(v, name, 0, 1, strict=strict) for v in raw.split(",")
+                        ]
+                        vals = [v for v in vals if np.isfinite(v)]
+                        levels.append(float(np.mean(vals)) if vals else None)
+                    psi_1, psi_2 = levels
+                    fdr = number("FDR", 0, 1)
+                    dpsi = number("IncLevelDifference", -1, 1)
+                    if strict:
+                        number("PValue", 0, 1)
+                    # Only a completely absent pair denotes identity normalization.
+                    inc_fl, skip_fl = [
+                        _checked_value(_get_field(fields, cols, key), key, 0, np.inf)
+                        for key in ("IncFormLen", "SkipFormLen")
+                    ]
+                    if np.isnan(inc_fl) and np.isnan(skip_fl):
+                        inc_fl = skip_fl = 1.0
+                    elif not (inc_fl > 0 and skip_fl > 0 and 0 < inc_fl / skip_fl < np.inf):
+                        raise ValueError("Incomplete or invalid rMATS effective lengths")
+                    es, ee = int(fields[cols[start_col]]), int(fields[cols[end_col]])
+                    if es < 0 or ee <= es:
+                        raise ValueError("Invalid half-open exon coordinates")
 
                     # Flanking exon coordinates (when present)
                     up_es = (
@@ -470,6 +539,19 @@ def parse_rmats_output(
                         fields, cols,
                     )
 
+                    if eid in seen:
+                        if strict:
+                            raise ValueError(f"Duplicate event key {eid}")
+                        # Different genes can share a splice structure. Never let the
+                        # second row overwrite the first in downstream dictionaries.
+                        identity = fields[id_cols[0]] if id_cols else str(line_no)
+                        logger.warning(
+                            "Duplicate event key %s in %s at line %d", eid, fname, line_no
+                        )
+                        eid = f"{eid}:row={identity}:{line_no}"
+                    seen.add(eid)
+                    if total_count < min_total_count:
+                        continue
                     events.append(RmatsEvent(
                         event_id=eid,
                         event_type=et,

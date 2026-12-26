@@ -974,7 +974,7 @@ def _decompose_braid_v2(
         0.1,
     ) if max_weight > 0 else config.min_transcript_coverage
     use_relative = max_weight >= config.min_transcript_coverage
-    for path, weight in zip(candidates, weights):
+    for path, weight in zip(candidates, weights, strict=True):
         if weight <= 0:
             continue
         passes_absolute = weight >= config.min_transcript_coverage

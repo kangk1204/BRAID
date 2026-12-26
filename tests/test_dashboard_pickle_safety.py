@@ -50,7 +50,18 @@ def test_pickle_rejects_world_writable_trusted_root(
 ) -> None:
     root = tmp_path / "trusted"
     root.mkdir()
-    root.chmod(0o777)
+    # Windows chmod only changes the read-only bit. Exercise the same ACL
+    # branch with an injected broad grant and still use a real chmod on POSIX.
+    import os
+    if os.name == "nt":
+        import win32security as sec
+        sd = sec.SECURITY_DESCRIPTOR()
+        acl = sec.ACL()
+        acl.AddAccessAllowedAce(sec.ACL_REVISION, 2, sec.ConvertStringSidToSid("S-1-1-0"))
+        sd.SetSecurityDescriptorDacl(1,acl,0)
+        monkeypatch.setattr(sec,"GetFileSecurity",lambda *args: sd)
+    else:
+        root.chmod(0o777)
     monkeypatch.setenv("BRAID_TRUSTED_PKL_ROOT", str(root))
 
     try:

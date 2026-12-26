@@ -41,13 +41,14 @@ def _fmt(value) -> str:
     if isinstance(value, bool):
         return "yes" if value else "no"
     if isinstance(value, float):
-        return f"{value:.6f}"
+        return repr(float(value))
     return csv_safe(str(value))
 
 
 def write_tsv(rows: list[dict], path: str) -> None:
     """Write the calibrated events to a TSV (always; header even when empty)."""
-    with open(path, "w", encoding="utf-8") as fh:
+    from braid.atomic import atomic_open
+    with atomic_open(path, newline="") as fh:
         fh.write("\t".join(COLUMNS) + "\n")
         for r in rows:
             fh.write("\t".join(_fmt(r.get(c)) for c in COLUMNS) + "\n")
@@ -157,7 +158,7 @@ def make_figure(rows: list[dict], path_stem: str, *, caller: str = "", top_n: in
 
     top = rows[:top_n]
     ys = list(range(len(top)))[::-1]
-    for r, y in zip(top, ys):
+    for r, y in zip(top, ys, strict=True):
         color = TIER_COLORS.get(r["tier"], "#9aa0a6")
         axL.plot([r["ci_low"], r["ci_high"]], [y, y], "-", color=color, lw=2.0, alpha=0.85)
         axL.plot([r["dpsi"]], [y], "o", color=color, ms=5)

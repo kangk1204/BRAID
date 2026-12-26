@@ -62,12 +62,20 @@ def write_events_tsv(
         )
 
     psi_lookup: dict[str, PSIResult] = {r.event_id: r for r in psi_results}
+    keys = {e.event_id for e in events}
+    if (
+        len(keys) != len(events)
+        or len(psi_lookup) != len(psi_results)
+        or not psi_lookup.keys() <= keys
+    ):
+        raise ValueError("Duplicate or unrelated PSI/event IDs")
 
-    with open(output_path, "w", newline="") as fh:
+    from braid.atomic import atomic_open
+    with atomic_open(output_path, newline="") as fh:
         writer = csv.writer(fh, delimiter="\t")
         writer.writerow(TSV_HEADER)
 
-        for event, score in zip(events, scores):
+        for event, score in zip(events, scores, strict=True):
             psi = psi_lookup.get(event.event_id)
             psi_val = psi.psi if psi is not None else float("nan")
             inc_count = psi.inclusion_count if psi else 0
@@ -143,7 +151,8 @@ def write_ioe(
         output_path: Path to the output IOE file.
         events: List of AS events to write.
     """
-    with open(output_path, "w", newline="") as fh:
+    from braid.atomic import atomic_open
+    with atomic_open(output_path, newline="") as fh:
         writer = csv.writer(fh, delimiter="\t")
         writer.writerow([
             "seqname",

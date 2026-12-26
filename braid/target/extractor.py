@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from functools import lru_cache
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-import pysam
+if TYPE_CHECKING:
+    import pysam
 
 logger = logging.getLogger(__name__)
 
@@ -131,11 +133,11 @@ def load_gene_transcripts(
         Sorted list of transcript models for the gene.
     """
     chrom_filter = chrom or ""
-    return list(_load_gene_transcripts_cached(
-        gtf_path,
-        gene_name.upper(),
-        chrom_filter,
-    ))
+    # A replaced annotation can have the same length and timestamp (especially
+    # on Windows). Keep the cache local to the caller's run, never across files.
+    return list(
+        _load_gene_transcripts(str(Path(gtf_path).resolve()), gene_name.upper(), chrom_filter)
+    )
 
 
 def parse_region_string(region: str) -> TargetRegion:
@@ -157,6 +159,8 @@ def parse_region_string(region: str) -> TargetRegion:
     try:
         chrom, coords = region.rsplit(":", 1)
         start_str, end_str = coords.replace(",", "").split("-")
+        if not chrom.strip() or not 1 <= int(start_str) <= int(end_str):
+            raise ValueError("Invalid one-based genomic interval")
         return TargetRegion(
             chrom=chrom,
             start=int(start_str) - 1,  # Assume 1-based input
@@ -198,6 +202,7 @@ def extract_target_reads(
     stats = ExtractionStats()
     junctions: set[tuple[int, int]] = set()
 
+    import pysam
     with pysam.AlignmentFile(bam_path, "rb") as bam:
         for read in bam.fetch(region.chrom, region.start, region.end):
             if read.is_unmapped or read.is_secondary or read.is_supplementary:
@@ -255,14 +260,13 @@ def _parse_attr(attrs: str, key: str) -> str | None:
     return None
 
 
-@lru_cache(maxsize=1024)
-def _load_gene_transcripts_cached(
+def _load_gene_transcripts(
     gtf_path: str,
     query: str,
     chrom_filter: str,
 ) -> tuple[AnnotatedTranscript, ...]:
-    """Cached implementation for transcript lookup."""
-    transcripts: dict[str, dict] = {}
+    """Read an annotation snapshot for this lookup."""
+    transcripts: dict[tuple, dict] = {}
     with open(gtf_path, encoding="utf-8") as fh:
         for line in fh:
             if line.startswith("#"):
@@ -287,7 +291,8 @@ def _load_gene_transcripts_cached(
             if not tid:
                 continue
 
-            entry = transcripts.setdefault(tid, {
+            key = (tid, gid, chrom, fields[6])
+            entry = transcripts.setdefault(key, {
                 "transcript_id": tid,
                 "gene_name": gname or query,
                 "gene_id": gid,

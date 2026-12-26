@@ -117,7 +117,7 @@ def _warn_missing_dpsi(path: str, n: int) -> None:
         )
 
 
-def _read_rows(path: str) -> tuple[list[str], list[list[str]]]:
+def _read_rows(path: str, *, metadata: bool = False) -> tuple[list[str], list[list[str]]]:
     """Read a tab-separated table -> (header, rows).
 
     Uses ``utf-8-sig`` so a leading byte-order mark (BOM) from a Windows/Excel-
@@ -127,10 +127,14 @@ def _read_rows(path: str) -> tuple[list[str], list[list[str]]]:
     identically.
     """
     with open(path, encoding="utf-8-sig", newline="") as fh:
-        reader = csv.reader(fh, delimiter="\t")
+        lines = (line for line in fh if not line.lstrip().startswith("#")) if metadata else fh
+        reader = csv.reader(lines, delimiter="\t")
         rows = [r for r in reader if r and not (len(r) == 1 and r[0].strip() == "")]
     if not rows:
         return [], []
+    names = [s.strip().casefold() for s in rows[0] if s.strip()]
+    if len(set(names)) != len(names):
+        raise ValueError(f"Duplicate caller column in {path}")
     return rows[0], rows[1:]
 
 
@@ -181,6 +185,9 @@ def _select_col(
     """Resolve an override when supplied, otherwise fall back to fuzzy matching."""
     if override is not None:
         return _override_col(header, override, role=role, path=path)
+    exact = _find_col(header, *candidates)
+    if exact is not None:
+        return exact
     return _find_col(header, *candidates, contains=contains)
 
 
@@ -347,7 +354,7 @@ def parse_majiq(
     config = config or ParserConfig()
     if config.contrast is not None:
         raise ValueError("--contrast is only supported for --caller suppa2.")
-    header, rows = _read_rows(tsv)
+    header, rows = _read_rows(tsv, metadata=True)
     if not header:
         summary = ParseSummary(caller="majiq", parsed=0)
         return _maybe_result([], summary, return_summary)
@@ -361,12 +368,16 @@ def parse_majiq(
     )
     di = _select_col(
         header, config.dpsi_column, role="dpsi", path=tsv,
-        candidates=("e(dpsi)", "mean_dpsi", "median_dpsi", "dpsi"),
+        candidates=("dpsi_mean", "e(dpsi)", "mean_dpsi", "median_dpsi", "dpsi"),
     )
     pi = _select_col(
         header, config.pvalue_column, role="pvalue", path=tsv,
-        candidates=("p(|dpsi|", "probability", "prob"),
+        candidates=("probability_changing", "p(|dpsi|", "probability", "prob"),
     )
+    if pi is not None and config.pvalue_column is None:
+        name = header[pi].lower().replace(" ", "")
+        if "nonchang" in name or "unchang" in name or "<" in name or "non_chang" in name:
+            pi = None
     fi = _select_col(
         header, config.fdr_column, role="fdr", path=tsv,
         candidates=("fdr", "padj", "qval"),
@@ -375,7 +386,12 @@ def parse_majiq(
         header, config.support_column, role="support", path=tsv,
         candidates=("num_reads", "reads"),
     )
-    si = _find_col(header, "stdev", "std", "sd", contains=True)
+    coords = ("gene_id", "seqid", "strand", "event_type", "ref_exon_start",
+              "ref_exon_end", "start", "end", "is_intron", "other_exon_start", "other_exon_end")
+    v3 = li is None and all(k in header for k in coords)
+    fields = [header.index(k) for k in coords] if v3 else []
+    seen = set()
+    si = _find_col(header, "dpsi_std", "stdev", "std", "sd", contains=True)
     if di is None:
         raise ValueError(
             f"MAJIQ table {tsv}: no ΔPSI column found "
@@ -392,9 +408,30 @@ def parse_majiq(
         if not _in_dpsi_domain(dpsi):
             dropped_oor += 1
             continue
-        reads = _to_float(_cell(row, ri))
-        std = _to_float(_cell(row, si))
+        values = str(_cell(row,di)).replace(",", ";").split(";")
+        sel = next(j for j,x in enumerate(values) if _to_float(x)==dpsi)
+
+        def junction(idx, row=row, values=values, i=i, sel=sel):
+            raw = _cell(row,idx)
+            if raw is None:
+                return None
+            vals = raw.replace(",", ";").split(";")
+            if len(vals)==1:
+                return _to_float(vals[0])
+            if len(vals)!=len(values):
+                raise ValueError(f"Misaligned MAJIQ fields at row {i+2}")
+            return _to_float(vals[sel])
+        reads = junction(ri)
+        std = junction(si)
         eid = (_cell(row, li) or _cell(row, gi) or f"lsv_{i}").strip().strip('"')
+        if v3:
+            values = [_cell(row, j) for j in fields]
+            if not all(values):
+                raise ValueError(f"Incomplete MAJIQ junction identifier in {tsv}, row {i+1}")
+            eid = "|".join(values)
+            if eid in seen:
+                raise ValueError(f"Duplicate MAJIQ junction in {tsv}: {eid}")
+            seen.add(eid)
         out.append(CallerEvent(
             event_id=eid,
             gene=(_cell(row, gi) or "").strip().strip('"') or eid.split(";")[0],
@@ -406,7 +443,7 @@ def parse_majiq(
             # corrupt value outside [0, 1] (e.g. P=1.8 -> pvalue=-0.8 < any threshold)
             # would silently flag the LSV as caller-significant, so treat it as missing.
             pvalue=(1.0 - prob) if (prob is not None and 0.0 <= prob <= 1.0) else None,
-            fdr=_to_float(_cell(row, fi)),
+            fdr=junction(fi),
             sampling_std=std,
         ))
     _warn_missing_dpsi(tsv, missing)
@@ -418,7 +455,7 @@ def parse_majiq(
         pvalue_column=_column_name(header, pi),
         fdr_column=_column_name(header, fi),
         support_column=_column_name(header, ri),
-        event_id_column=_column_name(header, li),
+        event_id_column="|".join(coords) if v3 else _column_name(header, li),
         gene_column=_column_name(header, gi),
         dropped_missing_dpsi=missing,
         dropped_out_of_range=dropped_oor,
@@ -512,10 +549,12 @@ def parse_suppa2(
             header, config.pvalue_column, role="pvalue", path=dpsi_path,
             candidates=("p-val", "pval", "p_val"),
         )
-        if config.dpsi_column is not None and config.pvalue_column is None:
+        if config.pvalue_column is None:
             paired = _suppa2_matching_pvalue_col(header, di)
             if paired is not None:
                 pj = paired
+            elif sum("dpsi" in h.lower() for h in header) > 1:
+                pj = None
     if di is None:
         raise ValueError(
             f"SUPPA2 table {dpsi_path}: no dPSI column found "
@@ -553,9 +592,15 @@ def parse_suppa2(
     # the RAW header) instead breaks the supported no-placeholder format when both header
     # and data carry a trailing tab (e.g. an Excel round-trip), dropping every row. Trim
     # both sides so the comparison reflects real field counts in all four combinations.
-    id_in_data = (
-        _trailing_trimmed_len(rows[0]) > _trailing_trimmed_len(header) if rows else False
-    )
+    # When column zero itself is a contrast the ID header is omitted, even
+    # when the last field of the first data row is empty.
+    id_in_data = bool(header and ii is None and (
+        header[0].lower().endswith("dpsi") or
+        (di != 0 and rows and _trailing_trimmed_len(rows[0]) > _trailing_trimmed_len(header))
+    ))
+    if config.fdr_column is None and n_dpsi > 1:
+        prefix = header[di].lower().removesuffix("_dpsi")
+        fi = _find_col(header, *(prefix+"_"+t for t in ("fdr","padj","qval")))
     def shifted(idx: int | None) -> int | None:
         return (idx + 1) if (id_in_data and idx is not None) else idx
 

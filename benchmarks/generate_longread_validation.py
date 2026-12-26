@@ -270,7 +270,7 @@ def main() -> None:
         axes3[0].set_xticklabels(names, rotation=15)
         axes3[0].set_ylim(80, 100)
         axes3[0].legend()
-        for bar, val in zip(bars1, gencode_vals):
+        for bar, val in zip(bars1, gencode_vals, strict=True):
             axes3[0].text(
                 bar.get_x() + bar.get_width()/2,
                 val + 0.2,
@@ -278,7 +278,7 @@ def main() -> None:
                 ha="center",
                 fontsize=8,
             )
-        for bar, val in zip(bars2, lr_vals):
+        for bar, val in zip(bars2, lr_vals, strict=True):
             axes3[0].text(
                 bar.get_x() + bar.get_width()/2,
                 val + 0.2,
@@ -309,7 +309,7 @@ def main() -> None:
         axes3[1].set_xticks(list(x))
         axes3[1].set_xticklabels(names, rotation=15)
         axes3[1].legend()
-        for bar, val in zip(bars1, gencode_vals):
+        for bar, val in zip(bars1, gencode_vals, strict=True):
             axes3[1].text(
                 bar.get_x() + bar.get_width()/2,
                 val + 100,
@@ -317,7 +317,7 @@ def main() -> None:
                 ha="center",
                 fontsize=8,
             )
-        for bar, val in zip(bars2, lr_vals):
+        for bar, val in zip(bars2, lr_vals, strict=True):
             axes3[1].text(
                 bar.get_x() + bar.get_width()/2,
                 val + 100,

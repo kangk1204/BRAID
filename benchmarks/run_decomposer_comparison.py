@@ -304,12 +304,10 @@ def _assess_truth_motif_compatibility(
 ) -> dict[str, float | int]:
     """Measure how compatible synthetic truth introns are with motif validation."""
     truth_tx = _parse_gtf_transcripts(str(truth_gtf))
-    introns: set[tuple[int, int]] = set()
-    chrom_name = "chr1"
-    for _tx_id, exons in truth_tx.items():
-        sorted_exons = sorted(exons)
-        for i in range(len(sorted_exons) - 1):
-            introns.add((sorted_exons[i][1], sorted_exons[i + 1][0]))
+    introns = set()
+    for (chrom, strand, _), exons in truth_tx.items():
+        for x,y in zip(exons,exons[1:]):
+            introns.add((chrom, x[1], y[0]))
     if not introns:
         return {
             "truth_unique_introns": 0,
@@ -317,14 +315,15 @@ def _assess_truth_motif_compatibility(
             "canonical_truth_fraction": 0.0,
         }
 
-    starts = np.array([start for start, _end in sorted(introns)], dtype=np.int64)
-    ends = np.array([end for _start, end in sorted(introns)], dtype=np.int64)
     reference = ReferenceGenome(str(reference_path))
+    canonical_truth_introns=0
     try:
-        valid_mask = reference.validate_junctions(chrom_name, starts, ends)
+        for chrom in sorted({i[0] for i in introns}):
+            rows=sorted((start,end) for c,start,end in introns if c==chrom)
+            starts,ends=np.array(rows,dtype=np.int64).T.copy()
+            canonical_truth_introns+=int(np.sum(reference.validate_junctions(chrom, starts, ends)))
     finally:
         reference.close()
-    canonical_truth_introns = int(np.sum(valid_mask))
     return {
         "truth_unique_introns": len(introns),
         "canonical_truth_introns": canonical_truth_introns,

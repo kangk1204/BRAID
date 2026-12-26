@@ -5,10 +5,22 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from typing import TYPE_CHECKING
 
 from braid import __version__
 from braid.output_safety import csv_safe
-from braid.pipeline import AssemblyPipeline, PipelineConfig
+
+if TYPE_CHECKING:
+    from braid.pipeline import AssemblyPipeline, PipelineConfig
+else:
+    # Standalone table commands don't need the alignment or GPU stack.
+    def AssemblyPipeline(*args, **kwargs):
+        from braid.pipeline import AssemblyPipeline as pipeline
+        return pipeline(*args, **kwargs)
+
+    def PipelineConfig(*args, **kwargs):
+        from braid.pipeline import PipelineConfig as config
+        return config(*args, **kwargs)
 
 logger = logging.getLogger(__name__)
 

@@ -427,7 +427,7 @@ def _bin_aware_cal():
     from braid.target.conformal import ConformalCalibrator
     return ConformalCalibrator(
         alpha=0.05, q_global=0.5,
-        q_by_bin={"<20": 0.01, "250+": 0.05},
+        q_by_bin={"<20": 0.01, "250+": 0.60},
         q_by_event_type={"SE": 0.02},
         q_by_group={"SE|<20": 0.03},
         scale_kind="absolute_dpsi",
@@ -459,5 +459,5 @@ def test_real_support_of_1000_is_known_and_uses_support_bin():
     half = (r["ci_high"] - r["ci_low"]) / 2
     assert r["support_known"] is True
     assert r["total_support"] == pytest.approx(1000.0)
-    # support 1000 -> "250+" bin; event_type RI has no q -> bin q 0.05 (NOT global 0.5)
-    assert half == pytest.approx(0.05, abs=1e-6)
+    # An informative support bin can widen the pooled band.
+    assert half == pytest.approx(0.60, abs=1e-6)

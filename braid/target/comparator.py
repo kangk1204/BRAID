@@ -275,7 +275,7 @@ def _chains_match(
     """Check if two intron chains match within tolerance."""
     if len(chain_a) != len(chain_b):
         return False
-    for (a_donor, a_acc), (b_donor, b_acc) in zip(chain_a, chain_b):
+    for (a_donor, a_acc), (b_donor, b_acc) in zip(chain_a, chain_b, strict=True):
         if abs(a_donor - b_donor) > tolerance or abs(a_acc - b_acc) > tolerance:
             return False
     return True

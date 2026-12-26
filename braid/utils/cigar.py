@@ -9,7 +9,8 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import numpy as np
-from numba import njit, prange
+
+from braid._optional import njit, prange
 
 # CIGAR operation codes (BAM encoding)
 CIGAR_M = 0   # alignment match (can be sequence match or mismatch)

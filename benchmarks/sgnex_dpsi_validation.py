@@ -300,7 +300,7 @@ def stage_analyze() -> dict:
         pts = -pts
     n = pts.size
     sb = assign_support_bins(sup).astype(str)
-    comp = np.array([f"{e}|{b}" for e, b in zip(et, sb)])  # event-type x support composite
+    comp = np.array([f"{e}|{b}" for e, b in zip(et, sb, strict=True)])  # event-type x support composite
     bands = {
         "constant_support": conformal_crossfit(pts, tru, np.ones(n), sup, 0.05),
         "adaptive_event_type": conformal_crossfit_grouped(
@@ -313,7 +313,7 @@ def stage_analyze() -> dict:
            "median_abs_residual": float(np.median(np.abs(tru - pts)))}
     for name, (lo, hi) in bands.items():
         cov = (tru >= lo) & (tru <= hi)
-        isc = float(np.mean([interval_score(y, a, b, 0.05) for y, a, b in zip(tru, lo, hi)]))
+        isc = float(np.mean([interval_score(y, a, b, 0.05) for y, a, b in zip(tru, lo, hi, strict=True)]))
         bins = {}
         for t in sorted(set(et.tolist())):
             m = et == t

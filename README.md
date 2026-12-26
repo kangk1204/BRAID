@@ -1,5 +1,7 @@
 # BRAID
 
+> **Development branch.** For the original benchmark scripts, defaults and reported results, use [snapshot 547332e](https://github.com/kangk1204/BRAID/tree/547332e9d4a5bf3f89d53eddf7595a6ae120ba52). This branch updates input checks, calibration and numerical output. The archived benchmark files below describe the earlier snapshot.
+
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 <!-- Live CI status badge (ruff + pytest are defined in .github/workflows/ci.yml).
@@ -232,7 +234,8 @@ uncertainty on top of existing event/count or differential-splicing tables.
 BRAID ships two default calibrators:
 
 - `braid differential` uses `differential_dpsi_conformal.json`, fit on real
-  RT-PCR residuals (`n=162`), for calibrated ΔPSI intervals.
+  RT-PCR residuals from 126 measured events. Absolute ΔPSI intervals use the pooled
+  quantile as a lower bound for support-specific widths.
 - `braid psi` uses `default_psi_conformal.json`, fit on a synthetic
   beta-binomial reference, for single-condition PSI intervals.
 - `braid filter` also uses the ΔPSI calibrator by default. For a finite-sample

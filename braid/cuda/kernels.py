@@ -23,7 +23,8 @@ Kernels cover four categories:
 from __future__ import annotations
 
 import numpy as np
-from numba import njit, prange  # noqa: I001
+
+from braid._optional import njit, prange  # noqa: I001
 
 # ---------------------------------------------------------------------------
 # 1. Coverage computation
@@ -44,13 +45,9 @@ def parallel_coverage_scan(
     the read end, then compute the prefix sum of the delta array to obtain
     the coverage at every base.
 
-    The parallelism is over reads (each read writes two delta entries).
-    Because multiple reads may update the same delta cell, we use a
-    thread-local accumulation strategy: each logical thread processes a
-    stripe of reads and writes directly into the shared delta array.
-    Numba's ``prange`` with atomic-free delta updates is safe here because
-    the ``+=`` / ``-=`` operations on ``int64`` arrays are compiled to
-    atomic add instructions by the Numba parallel backend.
+    Delta updates run in a serial loop because intervals can share endpoints.
+    The prefix sum is serial as well. Give this kernel aligned blocks when
+    introns and deletions must be excluded from base coverage.
 
     Args:
         positions: 0-based alignment start per read (int64, length N).
@@ -63,6 +60,8 @@ def parallel_coverage_scan(
         per-base read coverage.
     """
     region_len = region_end - region_start
+    if region_len < 0 or len(positions) != len(end_positions):
+        raise ValueError("Invalid region or mismatched coverage inputs")
     delta = np.zeros(region_len + 1, dtype=np.int64)
 
     n_reads = positions.shape[0]

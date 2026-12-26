@@ -98,7 +98,7 @@ def _summarize_rows(
         calibrated_confident = [row for row in rows if bool(row["raw_confident"])]
     else:
         calibrated_confident = [
-            row for row, width in zip(rows, widths)
+            row for row, width in zip(rows, widths, strict=True)
             if bool(row["raw_confident"]) and width < _threshold_for_row(row)
         ]
     calibrated_confident_correct = [
@@ -1255,14 +1255,14 @@ def main() -> None:
 
     # Benchmark 1: PacBio long-read PSI validation
     r = benchmark_pacbio_junction_validation(count_scale=args.count_scale)
-    if r:
-        results["pacbio_psi"] = r
-
-    # Save
+    if not r or not r.get("per_event"):
+        raise RuntimeError("Missing PacBio validation records")
+    results["pacbio_psi"] = r
+    from braid.atomic import atomic_open
     output = args.output
-    os.makedirs(os.path.dirname(output), exist_ok=True)
-    with open(output, "w") as f:
-        json.dump(results, f, indent=2)
+    os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+    with atomic_open(output) as f:
+        json.dump(results, f, indent=2, allow_nan=False)
     print(f"\nSaved to {output}")
 
 

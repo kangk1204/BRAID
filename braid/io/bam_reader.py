@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-import pysam
 
+from braid._optional import pysam
 from braid.utils.cigar import CIGAR_N
 
 logger = logging.getLogger(__name__)
@@ -198,7 +198,7 @@ class BamReader:
             header = af.header
             self._chromosomes: list[str] = list(header.references)
             self._chromosome_lengths: dict[str, int] = dict(
-                zip(header.references, header.lengths)
+                zip(header.references, header.lengths, strict=True)
             )
 
         logger.info(

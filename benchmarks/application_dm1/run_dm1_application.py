@@ -191,13 +191,13 @@ def run_braid(
     differential_model: str,
     force: bool = False,
 ) -> None:
-    if paths_.braid_tsv.exists() and paths_.braid_tsv.stat().st_size > 0 and not force:
-        return
+    # A previous TSV may use different settings, calibration or rMATS input.
     cmd = [
         sys.executable,
         "-m",
         "braid",
         "differential",
+        "--strict",
         "--rmats-dir",
         str(RMATS_DIR),
         "--output",
@@ -235,7 +235,7 @@ def add_application_columns(df: pd.DataFrame) -> pd.DataFrame:
     out["total_support"] = out["ctrl_support"] + out["treat_support"]
     out["signed_zero_margin"] = [
         _signed_zero_margin(float(lo), float(hi))
-        for lo, hi in zip(out["ci_low"], out["ci_high"])
+        for lo, hi in zip(out["ci_low"], out["ci_high"], strict=True)
     ]
     out["braid_score"] = out["signed_zero_margin"].abs() * out["prob_large_effect"]
     out["is_anchor_gene"] = out["gene"].isin(ANCHOR_GENES)

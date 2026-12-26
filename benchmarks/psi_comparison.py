@@ -14,69 +14,24 @@ Evaluates:
 
 from __future__ import annotations
 
-import os
+from pathlib import Path
 import sys
 
 import numpy as np
 
-sys.path.insert(0, ".")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def load_rmats_psi(rmats_dir: str, event_type: str = "SE") -> dict:
     """Load rMATS PSI values from output files."""
+    from braid.target.rmats_bootstrap import parse_rmats_output
     results = {}
-    # rMATS outputs: SE.MATS.JC.txt (junction counts only)
-    jc_file = os.path.join(rmats_dir, f"{event_type}.MATS.JC.txt")
-    if not os.path.exists(jc_file):
-        return results
-
-    with open(jc_file) as f:
-        header = f.readline().strip().split("\t")
-        for line in f:
-            fields = line.strip().split("\t")
-            if len(fields) < len(header):
-                continue
-            row = dict(zip(header, fields))
-
-            # Extract PSI for sample 1
-            inc_level = row.get("IncLevel1", "")
-            if not inc_level or inc_level == "NA":
-                continue
-
-            try:
-                psi_vals = [float(x) for x in inc_level.split(",") if x]
-                if not psi_vals:
-                    continue
-                psi = np.mean(psi_vals)
-            except ValueError:
-                continue
-
-            # Build event key
-            chrom = row.get("chr", "")
-            strand = row.get("strand", "")
-            if event_type == "SE":
-                exon_start = row.get("exonStart_0base", "")
-                exon_end = row.get("exonEnd", "")
-                key = f"SE:{chrom}:{exon_start}-{exon_end}:{strand}"
-            else:
-                key = f"{event_type}:{chrom}:{row.get('longExonStart_0base', '')}"
-
-            # Junction counts
-            inc_count = sum(
-                int(x) for x in row.get("IJC_SAMPLE_1", "0").split(",") if x
+    for ev in parse_rmats_output(rmats_dir, [event_type], min_total_count=0, strict=True):
+        if ev.sample_1_psi is not None:
+            results[ev.event_id] = dict(
+                psi=ev.sample_1_psi,inc_count=ev.sample_1_inc_count,
+                exc_count=ev.sample_1_exc_count,event_type=event_type,chrom=ev.chrom,
             )
-            exc_count = sum(
-                int(x) for x in row.get("SJC_SAMPLE_1", "0").split(",") if x
-            )
-
-            results[key] = {
-                "psi": psi,
-                "inc_count": inc_count,
-                "exc_count": exc_count,
-                "event_type": event_type,
-                "chrom": chrom,
-            }
-
     return results
 
 
@@ -103,6 +58,8 @@ def load_prism_psi(
         )
         for r in psi_results:
             key = r.event_id
+            if key in results:
+                raise ValueError(f"Duplicate estimate {key}")
             results[key] = {
                 "psi": r.psi,
                 "ci_low": r.ci_low,

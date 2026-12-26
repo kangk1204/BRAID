@@ -168,7 +168,7 @@ def render_sashimi(
             hoverinfo="skip",
         ))
 
-        for es, ee in zip(exon_starts, exon_ends):
+        for es, ee in zip(exon_starts, exon_ends, strict=True):
             fig.add_shape(
                 type="rect",
                 x0=es, x1=ee,

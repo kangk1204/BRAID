@@ -19,7 +19,7 @@ import logging
 import os
 import tempfile
 
-import pysam
+from braid._optional import pysam
 
 logger = logging.getLogger(__name__)
 
@@ -61,30 +61,42 @@ def self_validate_isoforms(
         - best_contig_coverage: float
     """
     # Step 1: Extract isoform sequences from reference
+    if k < 1 or k > 31 or min_kmer_count < 1 or not 0 <= min_match_fraction <= 1:
+        raise ValueError("Invalid k-mer or validation settings")
     isoform_seqs: list[str] = []
-    try:
-        with pysam.FastaFile(reference_path) as fasta:
-            for exons in isoform_exons:
-                seq_parts = []
-                for estart, eend in exons:
-                    seq_parts.append(fasta.fetch(chrom, estart, eend))
-                isoform_seqs.append("".join(seq_parts).upper())
-    except Exception as exc:
-        logger.warning("Failed to extract isoform sequences: %s", exc)
-        return [{"validated": False, "match_fraction": 0.0,
-                 "n_denovo_contigs": 0, "best_contig_coverage": 0.0}
-                for _ in isoform_exons]
+    with pysam.FastaFile(reference_path) as fasta:
+        for exons in isoform_exons:
+            seq_parts = []
+            for estart, eend in exons:
+                if estart < 0 or eend <= estart:
+                    raise ValueError("Invalid exon coordinates")
+                piece = fasta.fetch(chrom, estart, eend)
+                if len(piece) != eend - estart:
+                    raise ValueError("Truncated reference exon")
+                seq_parts.append(piece)
+            isoform_seqs.append("".join(seq_parts).upper())
 
     # Step 2: De novo assembly of reads from the region
     denovo_contigs = _run_denovo_for_validation(
-        bam_path, chrom, start, end, k, min_kmer_count,
+        bam_path,
+        chrom,
+        start,
+        end,
+        k,
+        min_kmer_count,
     )
 
     if not denovo_contigs:
         logger.info("No de novo contigs assembled")
-        return [{"validated": False, "match_fraction": 0.0,
-                 "n_denovo_contigs": 0, "best_contig_coverage": 0.0}
-                for _ in isoform_exons]
+        return [
+            {
+                "validated": False,
+                "match_fraction": 0.0,
+                "n_denovo_contigs": 0,
+                "best_contig_coverage": 0.0,
+            }
+            for _ in isoform_exons
+        ]
 
     # Step 3: Build k-mer index from de novo contigs
     kmer_k = min(k, 31)  # Use same k as assembly
@@ -92,30 +104,34 @@ def self_validate_isoforms(
     for contig_seq in denovo_contigs:
         seq = contig_seq.upper()
         for i in range(len(seq) - kmer_k + 1):
-            contig_kmers.add(seq[i:i + kmer_k])
+            contig_kmers.add(seq[i : i + kmer_k])
 
     logger.info(
         "De novo: %d contigs, %d unique %d-mers",
-        len(denovo_contigs), len(contig_kmers), kmer_k,
+        len(denovo_contigs),
+        len(contig_kmers),
+        kmer_k,
     )
 
     # Step 4: Validate each isoform
     results: list[dict] = []
     for iso_seq in isoform_seqs:
         if len(iso_seq) < kmer_k:
-            results.append({
-                "validated": False,
-                "match_fraction": 0.0,
-                "n_denovo_contigs": len(denovo_contigs),
-                "best_contig_coverage": 0.0,
-            })
+            results.append(
+                {
+                    "validated": False,
+                    "match_fraction": 0.0,
+                    "n_denovo_contigs": len(denovo_contigs),
+                    "best_contig_coverage": 0.0,
+                }
+            )
             continue
 
         # Count how many isoform k-mers are in de novo contigs
         total_kmers = len(iso_seq) - kmer_k + 1
         matched_kmers = 0
         for i in range(total_kmers):
-            kmer = iso_seq[i:i + kmer_k]
+            kmer = iso_seq[i : i + kmer_k]
             if kmer in contig_kmers:
                 matched_kmers += 1
 
@@ -128,31 +144,37 @@ def self_validate_isoforms(
             # Check how much of the isoform sequence is covered by this contig
             covered = 0
             for i in range(0, len(iso_seq) - kmer_k + 1, kmer_k):
-                kmer = iso_seq[i:i + kmer_k]
+                kmer = iso_seq[i : i + kmer_k]
                 if kmer in cseq:
                     covered += 1
-            total_checks = max(1, (len(iso_seq) - kmer_k + 1) // kmer_k)
+            total_checks = len(range(0, len(iso_seq) - kmer_k + 1, kmer_k))
             cov = covered / total_checks
             best_coverage = max(best_coverage, cov)
 
         validated = match_frac >= min_match_fraction
-        results.append({
-            "validated": validated,
-            "match_fraction": match_frac,
-            "n_denovo_contigs": len(denovo_contigs),
-            "best_contig_coverage": best_coverage,
-        })
+        results.append(
+            {
+                "validated": validated,
+                "match_fraction": match_frac,
+                "n_denovo_contigs": len(denovo_contigs),
+                "best_contig_coverage": best_coverage,
+            }
+        )
 
         logger.debug(
             "Isoform %d/%d: %.1f%% k-mer match, validated=%s",
-            len(results), len(isoform_exons),
-            match_frac * 100, validated,
+            len(results),
+            len(isoform_exons),
+            match_frac * 100,
+            validated,
         )
 
     n_validated = sum(1 for r in results if r["validated"])
     logger.info(
         "Self-validation: %d/%d isoforms validated (%.0f%% k-mer threshold)",
-        n_validated, len(results), min_match_fraction * 100,
+        n_validated,
+        len(results),
+        min_match_fraction * 100,
     )
 
     return results
@@ -199,11 +221,11 @@ def _run_denovo_for_validation(
             min_transcript_coverage=1.0,
         )
 
-        try:
-            transcripts, _ = run_denovo_assembly(config)
-        except Exception as exc:
-            logger.warning("De novo assembly failed: %s", exc)
+        transcripts, _ = run_denovo_assembly(config)
+        if not transcripts:
             return []
+        if not os.path.isfile(contigs_path):
+            raise FileNotFoundError(contigs_path)
 
         # Read contig sequences
         seqs: list[str] = []
@@ -220,4 +242,6 @@ def _run_denovo_for_validation(
                 if current:
                     seqs.append("".join(current))
 
+        if len(seqs) != len(transcripts):
+            raise ValueError("Contig count disagrees with assembly")
         return seqs

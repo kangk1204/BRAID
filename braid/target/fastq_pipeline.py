@@ -20,7 +20,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 
-import pysam
+from braid._optional import pysam
 
 logger = logging.getLogger(__name__)
 
@@ -293,10 +293,31 @@ def align_fastq_to_target(
     if len(fastq_paths) > 2:
         raise ValueError("Expected one single-end FASTQ or two paired-end FASTQs")
 
+    from pathlib import Path
+
+    from braid.atomic import protect_inputs, stage_files
+    if threads < 1:
+        raise ValueError("threads must be positive")
+    target=Path(output_bam)
+    for path in (target, Path(str(target)+".bai")):
+        protect_inputs(path,[*fastq_paths,target_fasta])
+    with stage_files(target.parent) as stage:
+        fresh=stage/target.name
+        with tempfile.TemporaryDirectory() as temp:
+            result=_align_staged(fastq_paths,target_fasta,str(fresh),threads,str(Path(temp)/"index"))
+        if not fresh.is_file() or fresh.stat().st_size==0:
+            if target.exists() or Path(str(target)+".bai").exists():
+                raise RuntimeError("No fresh alignment produced, preserving prior BAM")
+            fresh.unlink(missing_ok=True)
+        elif not Path(str(fresh)+".bai").is_file():
+            raise RuntimeError("Missing fresh BAM index")
+        return result
+
+
+def _align_staged(fastq_paths,target_fasta,output_bam,threads,idx_prefix):
     t0 = time.perf_counter()
 
     # Build HISAT2 index for target FASTA
-    idx_prefix = target_fasta + ".hisat2"
     subprocess.run(
         ["hisat2-build", "-q", target_fasta, idx_prefix],
         check=True, capture_output=True,

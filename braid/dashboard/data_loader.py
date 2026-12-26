@@ -144,7 +144,7 @@ def load_gtf_transcripts(gtf_path: str | Path) -> pd.DataFrame:
 
     rows = []
     for info in transcripts.values():
-        exon_pairs = sorted(zip(info["exon_starts"], info["exon_ends"]))
+        exon_pairs = sorted(zip(info["exon_starts"], info["exon_ends"], strict=True))
         es = [start for start, _ in exon_pairs]
         ee = [end for _, end in exon_pairs]
         rows.append({

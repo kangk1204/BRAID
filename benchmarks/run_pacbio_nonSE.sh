@@ -6,6 +6,7 @@
 set -euo pipefail
 # Run from the repo root (one level up from benchmarks/).
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 WD=benchmark_results/pacbio_regen
 REF=$WD/ref
 mkdir -p "$REF"
@@ -14,19 +15,19 @@ log(){ echo "[$(date +%H:%M:%S)] $*"; }
 GENCODE=https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_38
 
 # 1. GRCh38 primary assembly + GENCODE v38 annotation
-if [ ! -f "$REF/genome.fa" ]; then
+if [ ! -s "$REF/genome.fa" ]; then
   log "download GRCh38 primary assembly (~845 MB)"
-  curl -sL --retry 3 -o "$REF/genome.fa.gz" "$GENCODE/GRCh38.primary_assembly.genome.fa.gz"
+  curl -fsSL --retry 3 -o "$REF/genome.fa.gz" "$GENCODE/GRCh38.primary_assembly.genome.fa.gz"
   gunzip -f "$REF/genome.fa.gz"
 fi
-if [ ! -f "$REF/gencode.v38.gtf" ]; then
+if [ ! -s "$REF/gencode.v38.gtf" ]; then
   log "download GENCODE v38 GTF"
-  curl -sL --retry 3 -o "$REF/gencode.v38.gtf.gz" "$GENCODE/gencode.v38.annotation.gtf.gz"
+  curl -fsSL --retry 3 -o "$REF/gencode.v38.gtf.gz" "$GENCODE/gencode.v38.annotation.gtf.gz"
   gunzip -f "$REF/gencode.v38.gtf.gz"
 fi
 
 # 2. STAR genome index (114 GB RAM available)
-if [ ! -f "$REF/star/SAindex" ]; then
+if [ ! -s "$REF/star/SAindex" ]; then
   log "STAR genomeGenerate (GRCh38)"
   mkdir -p "$REF/star"
   STAR --runMode genomeGenerate --genomeDir "$REF/star" \

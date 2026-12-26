@@ -166,15 +166,11 @@ def test_pipe_helper_drains_large_aligner_stderr_without_deadlock():
     If stderr were an unread ``PIPE`` the producer would block on a full stderr
     buffer, never close stdout, and ``communicate()`` on the consumer would hang
     forever. Draining stderr to a temp file keeps both stages live. Uses real
-    ``sh``/``cat`` subprocesses because pipe backpressure cannot be faked.
+    Python subprocesses because pipe backpressure cannot be faked.
     """
-    producer = [
-        "sh", "-c",
-        "i=0; while [ $i -lt 40000 ]; do "
-        "echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 1>&2; "
-        "i=$((i+1)); done; echo PAYLOAD",
-    ]
-    consumer = ["cat"]
+    import sys
+    producer = [sys.executable, "-c", "import sys;sys.stderr.buffer.write(b'x'*2040000);print('PAYLOAD')"]
+    consumer = [sys.executable, "-c", "import sys;sys.exit(sys.stdin.read().strip()!='PAYLOAD')"]
     aligner_ret, aligner_err, sort_ret, sort_err = fp._pipe_aligner_to_sorter(
         producer, consumer,
     )

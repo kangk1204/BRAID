@@ -30,6 +30,7 @@ import logging
 import numpy as np
 
 from braid.adapters.base import confidence_tier
+from braid.atomic import atomic_open, protect_inputs
 from braid.output_safety import csv_safe
 
 logger = logging.getLogger(__name__)
@@ -113,7 +114,7 @@ def _informative_replicates(ev, sample: str) -> int:
     inc, exc = _replicate_vectors(ev, sample)
     if len(inc) != len(exc):
         return 0
-    return int(sum(1 for a, b in zip(inc, exc) if a + b > 0))
+    return int(sum(1 for a, b in zip(inc, exc, strict=True) if a + b > 0))
 
 
 def _complete_replicate_arrays(
@@ -183,6 +184,16 @@ def _draw_dpsi_samples(
     intended group -- the caller also negates the reported ``rmats_dpsi`` so its sign
     keeps matching BRAID's ``dpsi``.
     """
+    if ctrl_sample == "sample_2" and treat_sample == "sample_1":
+        # Freeze RNG consumption in physical sample order, even for unequal depths.
+        draws1, psi1, psi2, model, n1, n2 = _draw_dpsi_samples(
+            ev, ctrl_inc=treat_inc, ctrl_exc=treat_exc, treat_inc=ctrl_inc,
+            treat_exc=ctrl_exc, ratio=ratio, draws=draws, rng=rng,
+            differential_model=differential_model,
+        )
+        return -draws1, psi2, psi1, model, n2, n1
+    if (ctrl_sample, treat_sample) != ("sample_1", "sample_2"):
+        raise ValueError("Expected two distinct rMATS sample labels")
     ctrl_n = _available_replicates(ev, ctrl_sample)
     treat_n = _available_replicates(ev, treat_sample)
 
@@ -348,7 +359,7 @@ def run_differential(args: argparse.Namespace) -> None:
         raise ValueError(f"fdr must be in [0, 1], got {fdr_threshold}")
     if args.min_support < 0:
         raise ValueError(f"min_support must be >= 0, got {args.min_support}")
-    if getattr(args, "effect_cutoff", 0.1) < 0.0:
+    if not 0 <= getattr(args, "effect_cutoff", 0.1) < np.inf:
         # A negative |ΔPSI| cutoff makes abs(dpsi) >= cutoff vacuously true for every
         # event, silently promoting tiers (not-significant -> supported). Reject it
         # here, matching `braid filter` (filter_cmd.py).
@@ -371,6 +382,12 @@ def run_differential(args: argparse.Namespace) -> None:
     )
 
     require_rmats_tables(args.rmats_dir, logger)
+    from braid.target.rmats_bootstrap import find_rmats_tables
+
+    protect_inputs(
+        args.output,
+        [*find_rmats_tables(args.rmats_dir).values(), getattr(args, "calibration", None)],
+    )
     events = parse_rmats_output(
         args.rmats_dir,
         min_total_count=args.min_support,
@@ -380,11 +397,12 @@ def run_differential(args: argparse.Namespace) -> None:
 
     calibrator = _resolve_differential_calibrator(args)
     if calibrator is not None:
+        if not np.isclose(1 - calibrator.alpha, args.confidence, atol=1e-12, rtol=0):
+            raise ValueError("--confidence must match the fitted calibrator or use --no-conformal")
         logger.info(
-            "Differential ΔPSI conformal calibration ON (scope=%s); the conformal "
-            "residual quantile carries the distribution-free finite-sample guarantee "
-            "under exchangeability, combined with a conservative depth-robust "
-            "sampling term.",
+            "Differential ΔPSI conformal calibration ON (scope=%s). Pooled minimum "
+            "plus sampling spread. Marginal coverage requires exchangeable scores "
+            "with the same estimator. Validate transfer and selected tiers separately.",
             calibrator.training_scope,
         )
     else:
@@ -416,6 +434,8 @@ def run_differential(args: argparse.Namespace) -> None:
         logger.info("Differential model sum: use pooled group counts.")
 
     alpha = 1.0 - args.confidence
+    from statistics import NormalDist
+    z = NormalDist().inv_cdf(1 - alpha / 2) if calibrator else None
     rng = np.random.default_rng(args.seed)
     results = []
 
@@ -435,12 +455,22 @@ def run_differential(args: argparse.Namespace) -> None:
     # Differential uses rMATS sample_1/sample_2 count vectors when biological
     # replicates are present; single-replicate or incomplete-vector rows keep the
     # legacy pooled-count posterior so older and sparse rMATS tables remain valid.
+    warned_bams = False
     for ev in events:
         ctrl_inc, ctrl_exc = get_group_counts(ev, sample=ctrl_sample)
         treat_inc, treat_exc = get_group_counts(ev, sample=treat_sample)
 
         # Raw read totals (the actual evidence) gate inclusion and choose the
         # conformal support bin.
+        if getattr(args, "ctrl", None) and getattr(args, "treat", None):
+            for group, sample in ((args.ctrl, ctrl_sample), (args.treat, treat_sample)):
+                if any(len(v) != len(group) for v in _replicate_vectors(ev, sample)):
+                    msg = f"{ev.event_id}: BAM count does not match {sample} replicate vectors"
+                    if getattr(args, "strict", False):
+                        raise ValueError(msg)
+                    if not warned_bams:
+                        logger.warning("%s. Using rMATS vectors. BAMs are labels only.", msg)
+                        warned_bams = True
         ctrl_total = ctrl_inc + ctrl_exc
         treat_total = treat_inc + treat_exc
 
@@ -487,14 +517,11 @@ def run_differential(args: argparse.Namespace) -> None:
         prob_large = float(np.mean(np.abs(dpsi_samples) >= args.effect_cutoff))
 
         if calibrator is not None:
-            # Depth-robust conformal ΔPSI interval: the calibrated half-width q covers
-            # the orthogonal-truth residual floor (fit on real RT-PCR residuals), combined
-            # in quadrature with the within-sample sampling spread z*dpsi_std so that
-            # coverage stays at nominal on lower-depth data without a refit (at fit
-            # depth dpsi_std is negligible and this reduces to +/- q).
+            # Quadrature widens the interval at a fixed center. This does not
+            # validate a different model, population or selection procedure.
             dpsi_ci_low, dpsi_ci_high = calibrator.robust_interval(
                 dpsi_mean, dpsi_std, float(ctrl_total + treat_total),
-                event_type=ev.event_type, clip=(-1.0, 1.0),
+                z=z, event_type=ev.event_type, clip=(-1.0, 1.0),
             )
         else:
             dpsi_ci_low = float(np.percentile(dpsi_samples, 100 * alpha / 2))
@@ -617,7 +644,7 @@ def _write_differential_tsv(results: list[dict], output: str) -> None:
         "rmats_fdr", "rmats_dpsi", "ctrl_support", "treat_support",
         "differential_model", "ctrl_replicates", "treat_replicates",
     ]
-    with open(output, "w", encoding="utf-8") as f:
+    with atomic_open(output, newline="") as f:
         f.write("\t".join(cols) + "\n")
         for r in results:
             vals = []
@@ -630,7 +657,7 @@ def _write_differential_tsv(results: list[dict], output: str) -> None:
                     # instead of "yes"/"no".
                     vals.append("yes" if v else "no")
                 elif isinstance(v, float):
-                    vals.append(f"{v:.6f}")
+                    vals.append(repr(float(v)))
                 else:
                     vals.append(csv_safe(str(v)))
             f.write("\t".join(vals) + "\n")

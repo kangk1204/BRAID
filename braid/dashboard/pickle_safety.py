@@ -7,6 +7,32 @@ import os
 import stat
 
 
+def _broadly_writable(root: str) -> bool:
+    """POSIX mode bits are synthetic on Windows. Check the actual DACL there."""
+    if os.name != "nt":
+        return bool(os.stat(root).st_mode & stat.S_IWOTH)
+    try:
+        import ntsecuritycon as rights
+        import win32security as sec
+        acl = sec.GetFileSecurity(root, sec.DACL_SECURITY_INFORMATION).GetSecurityDescriptorDacl()
+        if acl is None:
+            return True
+        broad = {"S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-7", "S-1-5-32-546"}
+        write = (rights.FILE_ADD_FILE | rights.FILE_ADD_SUBDIRECTORY | rights.FILE_DELETE_CHILD
+                 | rights.WRITE_DAC | rights.WRITE_OWNER | rights.DELETE
+                 | rights.GENERIC_WRITE | rights.GENERIC_ALL)
+        for idx in range(acl.GetAceCount()):
+            ace = acl.GetAce(idx)
+            if ace[0][0] not in (sec.ACCESS_ALLOWED_ACE_TYPE,sec.ACCESS_DENIED_ACE_TYPE):
+                raise ValueError("Unsupported access-control entry")
+            if (ace[0][0] == sec.ACCESS_ALLOWED_ACE_TYPE and (ace[1] & write)
+                    and sec.ConvertSidToStringSid(ace[2]) in broad):
+                return True
+        return False
+    except Exception as exc:
+        raise ValueError(f"Unable to verify Windows ACL for trusted root {root!r}: {exc}") from exc
+
+
 def trusted_pickle_roots(project_root: str | None = None) -> list[str]:
     """Return real trusted roots for legacy pickle artifacts."""
     env = os.environ.get("BRAID_TRUSTED_PKL_ROOT")
@@ -29,7 +55,7 @@ def trusted_pickle_roots(project_root: str | None = None) -> list[str]:
             if env:
                 raise ValueError(f"Trusted pickle root does not exist: {candidate!r}")
             continue
-        if os.stat(root).st_mode & stat.S_IWOTH:
+        if _broadly_writable(root):
             raise ValueError(f"Trusted pickle root is world-writable: {root!r}")
         roots.append(root)
     return roots

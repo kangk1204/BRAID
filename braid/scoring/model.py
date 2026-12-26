@@ -94,6 +94,25 @@ class TranscriptScorer:
     # Scoring
     # ------------------------------------------------------------------
 
+    def _check_feature_names(self, data):
+        if hasattr(data, "columns") and list(data.columns)!=list(self._feature_names):
+            raise ValueError("Feature name/order mismatch")
+        if getattr(data,"ndim",None)==1 and hasattr(data,"index") and not callable(data.index):
+            if list(data.index)!=list(self._feature_names):
+                raise ValueError("Feature name/order mismatch")
+
+    def _probability(self, X):
+        model = self._model
+        if model is None or set(model.classes_) != {0,1} or len(model.classes_) != 2:
+            raise ValueError("Expected binary model with classes 0 and 1")
+        if not len(X):
+            return np.empty(0)
+        probs = np.asarray(model.predict_proba(X),dtype=float)
+        if (probs.shape!=(len(X),2) or not np.isfinite(probs).all() or (probs<0).any()
+                or (probs>1).any() or not np.allclose(probs.sum(axis=1),1)):
+            raise ValueError("Invalid prediction shape or probability")
+        return probs[:,list(model.classes_).index(1)]
+
     def score(self, features: np.ndarray) -> float:
         """Score a single transcript given its feature vector.
 
@@ -107,7 +126,10 @@ class TranscriptScorer:
         Raises:
             ValueError: If *features* has the wrong shape.
         """
+        self._check_feature_names(features)
         features = np.asarray(features, dtype=np.float64)
+        if not np.isfinite(features).all():
+            raise ValueError("Nonfinite features")
         if features.ndim != 1:
             raise ValueError(
                 f"Expected 1-D feature array, got shape {features.shape}"
@@ -118,9 +140,7 @@ class TranscriptScorer:
             )
 
         if self.is_trained:
-            assert self._model is not None
-            proba = self._model.predict_proba(features.reshape(1, -1))
-            return float(proba[0, 1])
+            return float(self._probability(features.reshape(1,-1))[0])
         return self._heuristic_score(features)
 
     def score_batch(self, features_matrix: np.ndarray) -> np.ndarray:
@@ -136,7 +156,10 @@ class TranscriptScorer:
         Raises:
             ValueError: If *features_matrix* has the wrong shape.
         """
+        self._check_feature_names(features_matrix)
         features_matrix = np.asarray(features_matrix, dtype=np.float64)
+        if not np.isfinite(features_matrix).all():
+            raise ValueError("Nonfinite features")
         if features_matrix.ndim != 2:
             raise ValueError(
                 f"Expected 2-D feature matrix, got shape {features_matrix.shape}"
@@ -148,9 +171,7 @@ class TranscriptScorer:
             )
 
         if self.is_trained:
-            assert self._model is not None
-            proba = self._model.predict_proba(features_matrix)
-            return proba[:, 1].astype(np.float64)
+            return self._probability(features_matrix)
 
         # Vectorized heuristic fallback
         scores = np.array(
@@ -188,8 +209,15 @@ class TranscriptScorer:
             ValueError: If *X* or *y* have incompatible shapes or invalid
                 values.
         """
+        self._check_feature_names(X)
+        if hasattr(X,"columns") and hasattr(y,"index") and not callable(y.index):
+            if not X.index.is_unique or not X.index.equals(y.index):
+                raise ValueError("Sample and label IDs/order differ")
         X = np.asarray(X, dtype=np.float64)
-        y = np.asarray(y, dtype=np.int64)
+        y = np.asarray(y)
+        if not np.isfinite(X).all() or y.dtype.kind not in "biuf" or not np.isin(y,[0,1]).all():
+            raise ValueError("Features must be finite and y must contain only 0 and 1")
+        y = y.astype(np.int64)
 
         if X.ndim != 2:
             raise ValueError(f"X must be 2-D, got shape {X.shape}")
@@ -285,7 +313,9 @@ class TranscriptScorer:
             "feature_names": self._feature_names,
             "version": "1.0",
         }
-        joblib.dump(payload, str(output_path), compress=3)
+        from braid.atomic import stage_files
+        with stage_files(output_path.parent) as stage:
+            joblib.dump(payload, str(stage / output_path.name), compress=3)
         logger.info("Model saved to %s", path)
 
     def load(self, path: str, *, allow_untrusted: bool = False) -> None:
@@ -354,6 +384,10 @@ class TranscriptScorer:
                 "model."
             )
 
+        if (not stored_names or getattr(model,"n_features_in_",None)!=self.n_features
+                or set(getattr(model, "classes_",[]))!={0,1}
+                or not isinstance(payload.get("metadata", {}),dict)):
+            raise ValueError("Missing or invalid model feature schema, classes or metadata")
         self._model = model
         self._trained = True
         self._training_metadata = payload.get("metadata", {})
@@ -387,7 +421,7 @@ class TranscriptScorer:
             )
         assert self._model is not None
         importances = self._model.feature_importances_
-        return dict(zip(self._feature_names, importances.tolist()))
+        return dict(zip(self._feature_names, importances.tolist(), strict=True))
 
     # ------------------------------------------------------------------
     # Heuristic fallback

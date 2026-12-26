@@ -62,6 +62,9 @@ def beta_binomial_ci(
         BetaBinomialResult with credible interval bounds and posterior
         parameters.
     """
+    if not (0<=inclusion_count<=total_count<math.inf and 0<alpha_prior<math.inf
+            and 0<beta_prior<math.inf and 0<ci_level<1):
+        raise ValueError("Invalid beta-binomial counts, prior or confidence level")
     exclusion_count = total_count - inclusion_count
     alpha_post = alpha_prior + inclusion_count
     beta_post = beta_prior + exclusion_count
@@ -132,7 +135,7 @@ def psi_significance_filter(
         if result.total_reads < min_reads:
             continue
         ci_width = result.ci_high - result.ci_low
-        if ci_width > max_ci_width:
+        if not 0 <= result.ci_low <= result.ci_high <= 1 or ci_width > max_ci_width:
             continue
         filtered.append(result)
 

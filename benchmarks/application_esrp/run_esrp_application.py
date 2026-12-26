@@ -316,7 +316,7 @@ def make_figure(p: Paths, anchor: pd.DataFrame) -> None:
         ])
         hc = recov["braid_high_confidence"].to_numpy() > 0
         colors = np.where(hc, "#08519C", "#6BAED6")
-        for yi, xi, lo, hi, ci in zip(y, x, xerr[0], xerr[1], colors):
+        for yi, xi, lo, hi, ci in zip(y, x, xerr[0], xerr[1], colors, strict=True):
             ax.errorbar(xi, yi, xerr=[[lo], [hi]], fmt="o", color=ci, ecolor=ci,
                         elinewidth=1.1, capsize=2, markersize=3.5)
         ax.axvline(0, color="#636363", linewidth=0.6)

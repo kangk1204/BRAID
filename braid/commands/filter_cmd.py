@@ -189,6 +189,7 @@ def _print_parse_summary(summary, events, *, sign: str) -> None:
 
 def run_filter(args: argparse.Namespace) -> None:
     """Execute the filter subcommand."""
+    args = argparse.Namespace(**vars(args))
     verbose = getattr(args, "verbose", False)
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
 
@@ -213,7 +214,7 @@ def run_filter(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"input not found: {args.input}")
     if not 0.0 <= args.sig_threshold <= 1.0:
         raise ValueError(f"sig-threshold must be in [0, 1], got {args.sig_threshold}")
-    if args.effect_cutoff < 0.0:
+    if not 0 <= args.effect_cutoff < np.inf:
         raise ValueError(f"effect-cutoff must be >= 0, got {args.effect_cutoff}")
     # top_n slices the figure short-list as rows[:top_n]; a negative value silently
     # drops events via Python slice semantics (rows[:-1] == all but the last) and 0
@@ -290,12 +291,24 @@ def run_filter(args: argparse.Namespace) -> None:
 
     out = args.output
     tsv_path = f"{out}.tsv"
-    write_tsv(rows, tsv_path)
-    wrote_xlsx = write_excel(rows, f"{out}.xlsx", caller=args.caller)
-    wrote_fig = (
-        make_figure(rows, out, caller=args.caller, top_n=args.top_n)
-        if args.make_figure else False
-    )
+    from pathlib import Path
+
+    from braid.atomic import protect_inputs, stage_files
+    sources = [args.input, args.calibration]
+    if args.caller == "rmats":
+        from braid.target.rmats_bootstrap import find_rmats_tables
+        sources.extend(find_rmats_tables(args.input).values())
+    for ext in (".tsv", ".xlsx", ".png", ".pdf", ".svg"):
+        protect_inputs(f"{out}{ext}", sources)
+    with stage_files(Path(out).parent) as stage:
+        stem = stage / Path(out).name
+        write_tsv(rows, f"{stem}.tsv")
+        wrote_xlsx = write_excel(rows, f"{stem}.xlsx", caller=args.caller)
+        wrote_fig = (
+            make_figure(rows, str(stem), caller=args.caller, top_n=args.top_n)
+            if args.make_figure
+            else False
+        )
 
     counts = tier_counts(rows)
     n_reliable = sum(1 for r in rows if r["reliable"])

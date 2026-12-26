@@ -391,7 +391,7 @@ def _determine_exon_boundaries(
     # Build junction span set for intronic checking.
     junction_spans: list[tuple[int, int]] = [
         (int(js), int(je))
-        for js, je in zip(junction_starts, junction_ends)
+        for js, je in zip(junction_starts, junction_ends, strict=True)
     ]
 
     # Create segments between consecutive boundary points.
@@ -781,7 +781,7 @@ class SpliceGraphBuilder:
         # --- Stage 4: Filter low-coverage exons --------------------------
         filtered_exons: list[tuple[int, int]] = []
         filtered_coverages: list[float] = []
-        for (exon_start, exon_end), cov in zip(exons, exon_coverages):
+        for (exon_start, exon_end), cov in zip(exons, exon_coverages, strict=True):
             if cov >= cfg.min_exon_coverage:
                 filtered_exons.append((exon_start, exon_end))
                 filtered_coverages.append(cov)
@@ -794,12 +794,12 @@ class SpliceGraphBuilder:
             rel_threshold = max_cov * cfg.min_relative_exon_coverage
             # Keep exons needed for junction connectivity even if low-cov.
             junction_endpoints: set[int] = set()
-            for js, je in zip(locus_j_starts, locus_j_ends):
+            for js, je in zip(locus_j_starts, locus_j_ends, strict=True):
                 junction_endpoints.add(js)
                 junction_endpoints.add(je)
             rel_exons: list[tuple[int, int]] = []
             rel_covs: list[float] = []
-            for (es, ee), cov in zip(filtered_exons, filtered_coverages):
+            for (es, ee), cov in zip(filtered_exons, filtered_coverages, strict=True):
                 if cov >= rel_threshold:
                     rel_exons.append((es, ee))
                     rel_covs.append(cov)
@@ -839,7 +839,7 @@ class SpliceGraphBuilder:
 
         # Exon nodes, sorted by genomic position.
         exon_node_ids: list[int] = []
-        for (exon_start, exon_end), cov in zip(filtered_exons, filtered_coverages):
+        for (exon_start, exon_end), cov in zip(filtered_exons, filtered_coverages, strict=True):
             nid = graph.add_node(
                 start=exon_start,
                 end=exon_end,
@@ -875,7 +875,7 @@ class SpliceGraphBuilder:
         # starting at junction_end.  When multiple exons share a boundary,
         # create edges for all matching source/destination pairs.
         for j_start, j_end, j_count in zip(
-            locus_j_starts, locus_j_ends, locus_j_counts,
+            locus_j_starts, locus_j_ends, locus_j_counts, strict=True,
         ):
             src_nids = exon_end_map.get(j_start, [])
             dst_nids = exon_start_map.get(j_end, [])

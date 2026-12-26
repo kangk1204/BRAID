@@ -1,7 +1,7 @@
 """Pre-indexed GENCODE annotation for fast region queries.
 
 Loads the entire GENCODE GTF once and builds chromosome-indexed
-data structures for O(1) lookup of reference transcripts overlapping
+data structures for overlap lookup of reference transcripts overlapping
 any genomic region.
 """
 
@@ -32,6 +32,7 @@ class IndexedAnnotation:
     _chrom_starts: dict[str, list[int]] = field(default_factory=dict)
     n_transcripts: int = 0
     n_chromosomes: int = 0
+    _prefix_end: dict[str, list[int]] = field(default_factory=dict)
 
 
 def load_annotation_index(gtf_path: str) -> IndexedAnnotation:
@@ -47,48 +48,64 @@ def load_annotation_index(gtf_path: str) -> IndexedAnnotation:
         Indexed annotation ready for fast queries.
     """
     import time
+
     t0 = time.perf_counter()
 
     # Parse all transcripts
+    bounds: dict[str, tuple[int, int]] = {}
     tx_data: dict[str, dict] = {}  # tid -> {exons, ...}
     chrom_txs: dict[str, list] = defaultdict(list)
 
     with open(gtf_path, encoding="utf-8") as fh:
         for line in fh:
-            if line.startswith("#"):
+            if not line.strip() or line.startswith("#"):
                 continue
             fields = line.rstrip("\n").split("\t")
             if len(fields) < 9:
-                continue
+                raise ValueError("Incomplete GTF row")
 
             chrom = fields[0]
             feat_type = fields[2]
-            start = int(fields[3]) - 1
-            end = int(fields[4])
-            attrs = fields[8]
-
-            tid = _parse_attr(attrs, "transcript_id")
-            if not tid:
+            if feat_type not in {"transcript", "exon"}:
                 continue
-
-            if feat_type == "transcript":
-                gname = _parse_attr(attrs, "gene_name")
-                tx_data[tid] = {
+            start, end = int(fields[3]) - 1, int(fields[4])
+            attrs = fields[8]
+            tid = _parse_attr(attrs, "transcript_id")
+            if not tid or start < 0 or start >= end:
+                raise ValueError(f"Invalid GTF {feat_type} at {chrom}:{start}-{end}")
+            name = _parse_attr(attrs, "gene_name")
+            tx = tx_data.setdefault(
+                tid,
+                {
                     "transcript_id": tid,
-                    "gene_name": gname,
+                    "gene_name": name,
                     "chrom": chrom,
-                    "start": start,
-                    "end": end,
+                    "strand": fields[6],
                     "exons": [],
-                }
-            elif feat_type == "exon":
-                if tid in tx_data:
-                    tx_data[tid]["exons"].append((start, end))
+                },
+            )
+            if tx["chrom"] != chrom or tx["strand"] != fields[6]:
+                raise ValueError(f"Inconsistent locus for {tid}")
+            if name and tx["gene_name"] not in (None, name):
+                raise ValueError(f"Inconsistent gene for {tid}")
+            tx["gene_name"] = tx["gene_name"] or name
+            if feat_type == "transcript":
+                if tid in bounds and bounds[tid] != (start, end):
+                    raise ValueError(f"Conflicting bounds for {tid}")
+                bounds[tid] = (start, end)
+            else:
+                tx["exons"].append((start, end))
 
     # Sort exons and build chromosome index
     idx = IndexedAnnotation()
     for tid, tx in tx_data.items():
-        tx["exons"].sort(key=lambda e: e[0])
+        exons = tx["exons"] = sorted(set(tx["exons"]))
+        if tid in bounds:
+            tx["start"], tx["end"] = bounds[tid]
+            if any(a < tx["start"] or b > tx["end"] for a, b in exons):
+                raise ValueError(f"Exon outside transcript {tid}")
+        else:
+            tx["start"], tx["end"] = exons[0][0], max(b for _, b in exons)
         chrom = tx["chrom"]
         chrom_txs[chrom].append((tx["start"], tx["end"], tx))
 
@@ -96,6 +113,9 @@ def load_annotation_index(gtf_path: str) -> IndexedAnnotation:
         txs.sort(key=lambda x: x[0])
         idx._chrom_data[chrom] = txs
         idx._chrom_starts[chrom] = [t[0] for t in txs]
+        from itertools import accumulate
+
+        idx._prefix_end[chrom] = list(accumulate((t[1] for t in txs), max))
 
     idx.n_transcripts = len(tx_data)
     idx.n_chromosomes = len(chrom_txs)
@@ -103,7 +123,9 @@ def load_annotation_index(gtf_path: str) -> IndexedAnnotation:
     elapsed = time.perf_counter() - t0
     logger.info(
         "Loaded GENCODE index: %d transcripts, %d chroms in %.2fs",
-        idx.n_transcripts, idx.n_chromosomes, elapsed,
+        idx.n_transcripts,
+        idx.n_chromosomes,
+        elapsed,
     )
 
     return idx
@@ -117,7 +139,7 @@ def query_region(
 ) -> list[dict]:
     """Query reference transcripts overlapping a region.
 
-    Uses binary search for O(log n) lookup.
+    Binary searches on starts and maximum ends bound candidate transcripts.
 
     Args:
         idx: Pre-indexed annotation.
@@ -128,23 +150,21 @@ def query_region(
     Returns:
         List of transcript dicts overlapping the region.
     """
-    if chrom not in idx._chrom_data:
+    if start < 0 or end < start:
+        raise ValueError("Invalid 0-based annotation interval")
+    if start == end or chrom not in idx._chrom_data:
         return []
 
     starts = idx._chrom_starts[chrom]
     data = idx._chrom_data[chrom]
 
-    # Binary search for first transcript that could overlap
-    lo = bisect.bisect_left(starts, start - 1_000_000)  # generous window
-    lo = max(0, lo)
-
+    lo = bisect.bisect_right(idx._prefix_end.get(chrom, []), start)
+    hi = bisect.bisect_left(starts, end)
     results: list[dict] = []
-    for i in range(lo, len(data)):
-        tx_start, tx_end, tx = data[i]
-        if tx_start > end:
-            break
-        if tx_end > start and tx_start < end:
-            results.append(tx)
+    for i in range(lo, hi):
+        _, tx_end, tx = data[i]
+        if tx_end > start:
+            results.append({**tx, "exons": tx["exons"].copy()})
 
     return results
 

@@ -70,6 +70,25 @@ class EventFeatures:
     event_type_onehot: list[float] = field(default_factory=lambda: [0.0] * NUM_EVENT_TYPES)
 
 
+def _align(events, psi_results):
+    wanted=[ev.event_id for ev in events]
+    values={r.event_id:r for r in psi_results}
+    if len(set(wanted))!=len(events) or len(values)!=len(psi_results) or set(wanted)!=values.keys():
+        raise ValueError("Event and PSI IDs must form a one-to-one match")
+    return [values[k] for k in wanted]
+
+
+def _training_data(features,labels):
+    if hasattr(features, "columns") and hasattr(labels, "index") and not callable(labels.index):
+        if not features.index.is_unique or not features.index.equals(labels.index):
+            raise ValueError("Event training indexes or order differ")
+    x,y=np.asarray(features),np.asarray(labels)
+    if (x.ndim!=2 or y.ndim!=1 or x.shape!=(len(y),len(FEATURE_NAMES))
+            or not np.isfinite(x).all() or not np.isin(y,[0,1]).all()):
+        raise ValueError("Expected aligned feature vectors and binary labels")
+    return x,y
+
+
 def extract_event_features(
     event: ASEvent,
     psi_result: PSIResult,
@@ -83,6 +102,8 @@ def extract_event_features(
     Returns:
         EventFeatures instance.
     """
+    if event.event_id!=psi_result.event_id:
+        raise ValueError("Mismatched event and PSI")
     total = psi_result.total_reads
     psi_val = psi_result.psi if not math.isnan(psi_result.psi) else 0.5
     ci_width = psi_result.ci_high - psi_result.ci_low
@@ -240,20 +261,24 @@ class EventClassifier:
             feature_arrays: Feature matrix of shape (n_events, 21).
             labels: Binary labels of shape (n_events,), 1 = confident event.
         """
+        feature_arrays,labels=_training_data(feature_arrays,labels)
         if len(feature_arrays) < 10:
+            self._model=None
+            self._is_trained=False
             logger.warning(
                 "Insufficient training data (%d events); using heuristic fallback.",
                 len(feature_arrays),
             )
             return
 
-        self._model = GradientBoostingClassifier(
+        model = GradientBoostingClassifier(
             n_estimators=self._n_estimators,
             max_depth=self._max_depth,
             learning_rate=self._learning_rate,
             random_state=42,
         )
-        self._model.fit(feature_arrays, labels)
+        model.fit(feature_arrays, labels)
+        self._model=model
         self._is_trained = True
         logger.info(
             "Trained EventClassifier on %d events (%.1f%% positive)",
@@ -293,7 +318,8 @@ class EventClassifier:
             List of confidence scores.
         """
         scores: list[float] = []
-        for event, psi in zip(events, psi_results):
+        psi_results=_align(events,psi_results)
+        for event, psi in zip(events, psi_results, strict=True):
             feat = extract_event_features(event, psi)
             scores.append(self.score(feat))
         return scores
@@ -459,9 +485,12 @@ class TransformerEventClassifier:
         Returns:
             List of confidence scores.
         """
+        psi_results=_align(events,psi_results)
+        if not events:
+            return []
         if self._is_trained and _TORCH_AVAILABLE and self._transformer is not None:
             arrays = []
-            for event, psi in zip(events, psi_results):
+            for event, psi in zip(events, psi_results, strict=True):
                 feat = extract_event_features(event, psi)
                 arrays.append(features_to_array(feat))
             batch = np.stack(arrays, axis=0)
@@ -472,7 +501,7 @@ class TransformerEventClassifier:
 
         return [
             self.score(extract_event_features(e, p))
-            for e, p in zip(events, psi_results)
+            for e, p in zip(events, psi_results, strict=True)
         ]
 
     def train_model(
@@ -497,24 +526,28 @@ class TransformerEventClassifier:
             logger.warning("PyTorch not available; cannot train Transformer.")
             return float("nan")
 
-        self._transformer = TransformerEventNet()
-        optimizer = torch.optim.Adam(self._transformer.parameters(), lr=lr)
+        feature_arrays,labels=_training_data(feature_arrays,labels)
+        if n_epochs<1 or len(labels)==0 or not 0<lr<np.inf:
+            raise ValueError("Empty training set or invalid optimizer parameters")
+        model = TransformerEventNet()
+        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
         criterion = nn.BCELoss()
 
         x = torch.from_numpy(feature_arrays).float()
         y = torch.from_numpy(labels).float().unsqueeze(-1)
 
-        self._transformer.train()
+        model.train()
         final_loss = 0.0
         for epoch in range(n_epochs):
             optimizer.zero_grad()
-            pred = self._transformer(x)
+            pred = model(x)
             loss = criterion(pred, y)
             loss.backward()
             optimizer.step()
             final_loss = loss.item()
 
-        self._transformer.eval()
+        model.eval()
+        self._transformer=model
         self._is_trained = True
         logger.info(
             "Trained Transformer classifier: final loss=%.4f", final_loss

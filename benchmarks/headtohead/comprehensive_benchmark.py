@@ -84,7 +84,7 @@ def _real_betas_interval_for_target(
             f"Missing betAS interval row ev{ev_idx}; row-order alignment is unsafe"
         )
     observed_truth = real_tru.get(ev_idx)
-    if observed_truth is None or abs(observed_truth - truth) > 1e-3:
+    if observed_truth is None or not (-1 <= observed_truth <= 1 and -1 <= truth <= 1) or abs(observed_truth - truth) > 1e-3:
         raise ValueError(
             "betAS truth row ev"
             f"{ev_idx} does not match target truth ({observed_truth!r} vs {truth!r}); "

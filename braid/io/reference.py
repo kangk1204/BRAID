@@ -10,7 +10,8 @@ import logging
 from pathlib import Path
 
 import numpy as np
-import pysam
+
+from braid._optional import pysam
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,7 @@ class ReferenceGenome:
     @property
     def chromosome_lengths(self) -> dict[str, int]:
         """Return dictionary mapping chromosome names to lengths."""
-        return dict(zip(self._fasta.references, self._fasta.lengths))
+        return dict(zip(self._fasta.references, self._fasta.lengths, strict=True))
 
     def fetch_sequence(self, chrom: str, start: int, end: int) -> str:
         """Fetch a reference sequence for a genomic region.

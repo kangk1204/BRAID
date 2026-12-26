@@ -334,7 +334,7 @@ def assemble_target(config: TargetConfig) -> TargetAssemblyResult:
     strand = graph.strand if graph.strand in ("+", "-") else "+"
 
     for idx, (tx, score) in enumerate(
-        zip(surviving, surviving_scores), start=1,
+        zip(surviving, surviving_scores, strict=True), start=1,
     ):
         exons = tx.exon_coords
         if not exons:
@@ -373,7 +373,7 @@ def assemble_target(config: TargetConfig) -> TargetAssemblyResult:
             region.start,
             region.end,
         )
-        for iso, cls in zip(result.isoforms, classifications):
+        for iso, cls in zip(result.isoforms, classifications, strict=True):
             iso.classification = cls.category
             iso.matched_ref_id = cls.matched_transcript_id
             iso.is_novel = cls.category not in ("exact_match", "single_exon")

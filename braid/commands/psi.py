@@ -13,6 +13,7 @@ import sys
 
 import numpy as np
 
+from braid.atomic import atomic_open, protect_inputs
 from braid.output_safety import csv_safe
 
 logger = logging.getLogger(__name__)
@@ -199,6 +200,19 @@ def run_psi(args: argparse.Namespace) -> None:
             parse_rmats_output,
         )
         require_rmats_tables(args.rmats_dir, logger)
+        from braid.target.rmats_bootstrap import find_rmats_tables
+
+        protect_inputs(
+            args.output,
+            [
+                *find_rmats_tables(args.rmats_dir).values(),
+                *bams,
+                getattr(args, "calibration", None),
+            ],
+        )
+        if conformal_calibrator is not None and not np.isclose(
+                args.confidence, 1-conformal_calibrator.alpha, atol=1e-12, rtol=0):
+            raise ValueError("--confidence must match the fitted calibrator or use --no-conformal")
         events = parse_rmats_output(
             args.rmats_dir, min_total_count=args.min_support,
             strict=getattr(args, "strict", False),
@@ -249,10 +263,15 @@ def run_psi(args: argparse.Namespace) -> None:
                 "for biological variance estimation.",
                 n_bams,
             )
+            events = [
+                ev
+                for ev in events
+                if ev.sample_1_inc_count + ev.sample_1_exc_count >= args.min_support
+            ]
             n_eff_reps = _resolve_effective_replicate_count(
                 events, n_bams,
                 allow_fallback=getattr(args, "allow_replicate_fallback", False),
-            )
+            ) if events else 0
             all_rep_results = []
             for i in range(n_eff_reps):
                 rep_results = _bootstrap_per_replicate(
@@ -322,7 +341,19 @@ def _resolve_effective_replicate_count(
         )
         for ev in events
     ]
-    n_table_reps = min(rep_lengths) if rep_lengths else 0
+    if len(set(rep_lengths)) > 1:
+        logger.error("Inconsistent replicate vectors across events, refusing to truncate counts")
+        raise SystemExit(1)
+    if any(
+        len(getattr(ev, "sample_1_inc_replicates", ()) or ())
+        != len(getattr(ev, "sample_1_exc_replicates", ()) or ())
+        for ev in events
+    ):
+        if not allow_fallback:
+            logger.error("Unequal IJC/SJC replicate counts, refusing to truncate")
+            raise SystemExit(1)
+        logger.warning("Explicit fallback selects only complete pairs. Unpaired counts excluded.")
+    n_table_reps = rep_lengths[0] if rep_lengths else 0
 
     if n_table_reps < 1:
         logger.error(
@@ -459,25 +490,30 @@ def _combine_replicate_results(
     """Combine per-replicate PSI results."""
     from scipy.stats import norm
 
-    if not all_rep_results or not all_rep_results[0]:
+    if not all_rep_results:
         return []
-
+    if not 0 < confidence_level < 1:
+        raise ValueError("Invalid confidence level")
     z = float(norm.ppf(1 - (1 - confidence_level) / 2))
+    by_rep = []
+    for rep in all_rep_results:
+        rows = {r.event_id:r for r in rep}
+        if len(rows) != len(rep) or (by_rep and rows.keys()!=by_rep[0].keys()):
+            raise ValueError("Duplicate or incomplete replicate event keys")
+        by_rep.append(rows)
     combined = []
-    base = all_rep_results[0]
-
-    for i, base_r in enumerate(base):
-        rep_psis = []
-        rep_vars = []
-        for rep in all_rep_results:
-            if i < len(rep):
-                rep_psis.append(rep[i].psi)
-                width = rep[i].ci_high - rep[i].ci_low
-                rep_vars.append((width / (2 * z)) ** 2)
-
-        if len(rep_psis) < 2:
-            combined.append(base_r)
+    for key, base_r in by_rep[0].items():
+        group = [rep[key] for rep in by_rep]
+        if any((r.gene,r.chrom,r.event_type,r.event_start,r.event_end) !=
+               (base_r.gene,base_r.chrom,base_r.event_type,base_r.event_start,base_r.event_end)
+               for r in group):
+            raise ValueError(f"Replicate identity conflict for {key}")
+        valid = [r for r in group if r.inclusion_count + r.exclusion_count > 0]
+        if len(valid) < 2:
+            combined.append(valid[0] if valid else base_r)
             continue
+        rep_psis = [r.psi for r in valid]
+        rep_vars = [((r.ci_high - r.ci_low)/(2*z))**2 for r in valid]
 
         bio_var = float(np.var(rep_psis, ddof=1))
         samp_var = float(np.mean(rep_vars))
@@ -489,8 +525,8 @@ def _combine_replicate_results(
         cv = total_std / mean_psi if mean_psi > 0 else float("nan")
 
         # Sum counts across replicates for output
-        total_inc = sum(rep[i].inclusion_count for rep in all_rep_results if i < len(rep))
-        total_exc = sum(rep[i].exclusion_count for rep in all_rep_results if i < len(rep))
+        total_inc = sum(r.inclusion_count for r in valid)
+        total_exc = sum(r.exclusion_count for r in valid)
 
         from dataclasses import replace
         combined.append(replace(
@@ -517,7 +553,11 @@ def _write_psi_tsv(
     rMATS --b1, sample_2 = --b2), so a single-sample sample_2 run is self-describing
     from the file alone.
     """
-    with open(output, "w", encoding="utf-8") as f:
+    def decimal(v):
+        s=f"{v:.4f}"
+        return s if abs(float(s)-v)<1e-15 and (v==0 or float(s)!=0) else repr(float(v))
+
+    with atomic_open(output, newline="") as f:
         f.write(
             "event_id\tevent_type\tgene\tchrom\tsample\tPSI\tCI_low\tCI_high\t"
             "CI_width\tCV\tinc_count\texc_count\tconfident\tmode\n"
@@ -526,8 +566,8 @@ def _write_psi_tsv(
             f.write(
                 f"{csv_safe(str(r.event_id))}\t{csv_safe(str(r.event_type))}\t"
                 f"{csv_safe(str(r.gene))}\t{csv_safe(str(r.chrom))}\t{sample}\t"
-                f"{r.psi:.4f}\t{r.ci_low:.4f}\t{r.ci_high:.4f}\t"
-                f"{getattr(r, 'ci_width', r.ci_high - r.ci_low):.4f}\t"
-                f"{r.cv:.4f}\t{r.inclusion_count}\t{r.exclusion_count}\t"
+                f"{decimal(r.psi)}\t{decimal(r.ci_low)}\t{decimal(r.ci_high)}\t"
+                f"{decimal(getattr(r, 'ci_width', r.ci_high - r.ci_low))}\t"
+                f"{decimal(r.cv)}\t{r.inclusion_count}\t{r.exclusion_count}\t"
                 f"{'yes' if r.is_confident else 'no'}\t{mode}\n"
             )

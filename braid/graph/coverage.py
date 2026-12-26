@@ -31,16 +31,7 @@ def compute_node_coverages(
         read_data: Bulk-extracted read data for the relevant region.
         chrom_id: Numeric chromosome ID to filter reads.
     """
-    if read_data.n_reads == 0:
-        return
-
-    # Filter to reads on this chromosome
-    chrom_mask = read_data.chrom_ids == chrom_id
-    positions = read_data.positions[chrom_mask]
-    end_positions = read_data.end_positions[chrom_mask]
-
-    if len(positions) == 0:
-        return
+    positions, end_positions, _ = _aligned_segments(read_data, chrom_id)
 
     for node_id in range(graph.n_nodes):
         node = graph.get_node(node_id)
@@ -73,11 +64,10 @@ def compute_edge_coverages(
         read_data: Bulk-extracted read data.
         chrom_id: Numeric chromosome ID.
     """
-    if read_data.n_reads == 0:
-        return
+    from collections import Counter
 
-    # Extract junctions from CIGAR
-    junctions = _extract_read_junctions(read_data, chrom_id)
+    junctions = Counter(_extract_read_junctions(read_data, chrom_id))
+    empty = not np.any(read_data.chrom_ids == chrom_id)
 
     for key, edge in list(graph._edges.items()):
         src_node = graph.get_node(edge.src)
@@ -85,20 +75,23 @@ def compute_edge_coverages(
 
         if edge.edge_type.value == 0:  # INTRON
             # Count reads with this exact junction
-            count = 0
-            for js, je in junctions:
-                if js == src_node.end and je == dst_node.start:
-                    count += 1
+            count = junctions[(src_node.end, dst_node.start)]
             graph._edges[key] = type(edge)(
-                src=edge.src, dst=edge.dst, edge_type=edge.edge_type,
-                weight=edge.weight, coverage=float(count),
+                src=edge.src,
+                dst=edge.dst,
+                edge_type=edge.edge_type,
+                weight=edge.weight,
+                coverage=float(count),
             )
         else:
             # Average of endpoint coverages
-            avg = (src_node.coverage + dst_node.coverage) / 2.0
+            avg = 0.0 if empty else (src_node.coverage + dst_node.coverage) / 2.0
             graph._edges[key] = type(edge)(
-                src=edge.src, dst=edge.dst, edge_type=edge.edge_type,
-                weight=edge.weight, coverage=avg,
+                src=edge.src,
+                dst=edge.dst,
+                edge_type=edge.edge_type,
+                weight=edge.weight,
+                coverage=avg,
             )
 
 
@@ -121,16 +114,9 @@ def compute_region_coverage(
     Returns:
         1D array of per-base coverage values.
     """
-    if read_data.n_reads == 0:
-        return np.zeros(region_end - region_start, dtype=np.int32)
-
-    chrom_mask = read_data.chrom_ids == chrom_id
-    positions = read_data.positions[chrom_mask]
-    end_positions = read_data.end_positions[chrom_mask]
-
-    if len(positions) == 0:
-        return np.zeros(region_end - region_start, dtype=np.int32)
-
+    if region_start < 0 or region_end < region_start:
+        raise ValueError("Invalid half-open coverage interval")
+    positions, end_positions, _ = _aligned_segments(read_data, chrom_id)
     return parallel_coverage_scan(positions, end_positions, region_start, region_end)
 
 
@@ -162,20 +148,43 @@ def _extract_read_junctions(
     Returns:
         List of (intron_start, intron_end) tuples.
     """
-    junctions: list[tuple[int, int]] = []
-    chrom_mask = read_data.chrom_ids == chrom_id
-    indices = np.where(chrom_mask)[0]
+    return _aligned_segments(read_data, chrom_id)[2]
 
-    for idx in indices:
-        start = read_data.cigar_offsets[idx]
-        end = read_data.cigar_offsets[idx + 1]
-        pos = int(read_data.positions[idx])
-        for j in range(start, end):
-            op = read_data.cigar_ops[j]
-            length = int(read_data.cigar_lens[j])
-            if op == 3:  # CIGAR_N
-                junctions.append((pos, pos + length))
-                pos += length
-            elif op in (0, 2, 7, 8):  # M, D, EQ, X
-                pos += length
-    return junctions
+
+def _aligned_segments(read_data: ReadData, chrom_id: int):
+    """Separate aligned bases from deletions and introns before computing depth."""
+    n = read_data.n_reads
+    offsets = read_data.cigar_offsets
+    ops, lens = read_data.cigar_ops, read_data.cigar_lens
+    vectors = (read_data.chrom_ids, read_data.positions, read_data.end_positions)
+    if any(v.ndim != 1 or len(v) != n for v in vectors):
+        raise ValueError("Mismatched read coordinates")
+    if (
+        offsets.ndim != 1
+        or len(offsets) != n + 1
+        or offsets[0] != 0
+        or offsets[-1] != len(ops)
+        or len(ops) != len(lens)
+        or np.any(offsets[1:] <= offsets[:-1])
+        or any(v.ndim != 1 or v.dtype.kind not in "iu" for v in (*vectors, ops, lens, offsets))
+    ):
+        raise ValueError("Invalid CIGAR arrays")
+    starts, ends, junctions = [], [], []
+    for i in np.flatnonzero(read_data.chrom_ids == chrom_id):
+        pos = int(read_data.positions[i])
+        if pos < 0:
+            raise ValueError("Negative read position")
+        for j in range(int(offsets[i]), int(offsets[i + 1])):
+            op, size = int(ops[j]), int(lens[j])
+            if op not in range(9) or size <= 0:
+                raise ValueError("Invalid CIGAR operation or length")
+            if op in (0, 7, 8):
+                starts.append(pos)
+                ends.append(pos + size)
+            elif op == 3:
+                junctions.append((pos, pos + size))
+            if op in (0, 2, 3, 7, 8):
+                pos += size
+        if pos != int(read_data.end_positions[i]):
+            raise ValueError("CIGAR disagrees with read end position")
+    return np.asarray(starts, dtype=np.int64), np.asarray(ends, dtype=np.int64), junctions

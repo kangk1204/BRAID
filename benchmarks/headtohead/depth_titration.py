@@ -74,7 +74,7 @@ def _recompute_inclevel(
 ) -> tuple[float, ...]:
     """rMATS length-normalized PSI per replicate; 0/0 replicates drop out (NA)."""
     out: list[float] = []
-    for i, s in zip(ijc, sjc):
+    for i, s in zip(ijc, sjc, strict=True):
         ni = i / inc_len
         ns = s / skip_len
         denom = ni + ns

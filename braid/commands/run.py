@@ -76,8 +76,10 @@ def _run_differential_mode(args: argparse.Namespace, output_dir: str) -> None:
     # Build a namespace compatible with the differential subcommand
     diff_args = argparse.Namespace(
         ctrl=args.ctrl,
+        swap_groups=getattr(args, "swap_groups", False),
         treat=args.treat,
         rmats_dir=args.rmats,
+        strict=getattr(args, "strict", False),
         output=os.path.join(output_dir, "differential.tsv"),
         replicates=args.replicates,
         confidence=args.confidence,
@@ -120,6 +122,7 @@ def _run_psi_mode(
     psi_args = argparse.Namespace(
         bam=bams,
         rmats_dir=args.rmats,
+        strict=getattr(args, "strict", False),
         output=os.path.join(output_dir, "psi.tsv"),
         replicates=args.replicates,
         confidence=args.confidence,
@@ -166,6 +169,8 @@ def _detect_applicable_modes(args: argparse.Namespace) -> list[Mode]:
     modes: list[Mode] = []
 
     # 1. rMATS given without groups → psi mode (event CI)
+    if getattr(args, "swap_groups", False) and not (has_ctrl and has_treat):
+        raise SystemExit("--swap-groups requires differential mode")
     if has_rmats and not (has_ctrl and has_treat):
         modes.append("psi")
 
@@ -344,6 +349,10 @@ def add_run_subparser(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         default=False,
         help="Allow rMATS/BAM replicate-count mismatch in PSI mode.",
+    )
+    parser.add_argument("--strict", action="store_true", help="Reject malformed rMATS input.")
+    parser.add_argument(
+        "--swap-groups", action="store_true", help="Reverse rMATS groups for differential."
     )
     parser.add_argument(
         "--differential-model",

@@ -471,6 +471,12 @@ def solve_nnls_regularized(
     from scipy.optimize import nnls
 
     condition_number = float("nan")
+    # Some SciPy builds abort inside the native NNLS routine on an empty
+    # matrix. With no constraints the minimum-norm solution is the zero vector.
+    if A.ndim == 2 and A.size == 0:
+        if b.ndim != 1 or b.shape[0] != A.shape[0]:
+            raise ValueError("NNLS observation vector does not match matrix rows")
+        return np.zeros(A.shape[1], dtype=float), condition_number
     if A.size > 0 and max(A.shape) <= cond_max_dim:
         try:
             condition_number = float(np.linalg.cond(A))
@@ -957,7 +963,7 @@ def decompose_graph_with_metrics(
         0.1,  # absolute floor to avoid retaining noise
     )
     weighted_paths: list[tuple[list[int], float]] = []
-    for path, w in zip(all_paths, weights):
+    for path, w in zip(all_paths, weights, strict=True):
         passes_absolute = w >= config.min_transcript_coverage
         passes_relative = use_relative and w >= relative_threshold
         if passes_absolute or passes_relative:

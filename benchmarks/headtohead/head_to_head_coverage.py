@@ -98,13 +98,10 @@ class SEEvent:
 
 
 def _ivec(s: str) -> tuple[int, ...]:
-    out = []
-    for tok in s.split(","):
-        tok = tok.strip()
-        if tok in ("", "NA"):
-            continue
-        out.append(int(round(float(tok))))
-    return tuple(out)
+    parts = [t.strip() for t in s.split(",")]
+    if any(not t.isascii() or not t.isdecimal() for t in parts):
+        raise ValueError(f"Invalid count vector: {s!r}")
+    return tuple(map(int, parts))
 
 
 def _fvec(s: str) -> tuple[float, ...]:
@@ -113,6 +110,8 @@ def _fvec(s: str) -> tuple[float, ...]:
         tok = tok.strip()
         if tok in ("", "NA"):
             continue
+        if not 0 <= float(tok) <= 1:
+            raise ValueError("PSI outside [0, 1]")
         out.append(float(tok))
     return tuple(out)
 
@@ -121,10 +120,9 @@ def _fna(s: str) -> float:
     s = (s or "").strip()
     if s in ("", "NA", "NaN", "NULL"):
         return float("nan")
-    try:
-        return float(s)
-    except ValueError:
-        return float("nan")
+    if not math.isfinite(float(s)):
+        raise ValueError("Nonfinite measurement")
+    return float(s)
 
 
 def _json_safe(obj):
@@ -155,10 +153,17 @@ def parse_se_table(path: str) -> list[SEEvent]:
             i = col.get(name)
             return fields[i] if i is not None and i < len(fields) else default
 
-        for line in f:
+        required = {"geneSymbol", "chr", "strand", "exonStart_0base", "exonEnd", "upstreamEE",
+                    "downstreamES", "IncFormLen", "SkipFormLen", "IncLevel1", "IncLevel2",
+                    "IncLevelDifference", "FDR", "IJC_SAMPLE_1", "IJC_SAMPLE_2",
+                    "SJC_SAMPLE_1", "SJC_SAMPLE_2"}
+        if any(header.count(k)!=1 for k in required):
+            raise ValueError(f"Missing/duplicate column in {path}")
+        ids=[i for i,k in enumerate(header) if k=="ID"]
+        for line_no, line in enumerate(f,2):
             fields = line.rstrip("\n").split("\t")
-            if len(fields) < len(header):
-                continue
+            if len(fields) != len(header) or len({fields[i] for i in ids})>1:
+                raise ValueError(f"Malformed row or IDs {path}:{line_no}")
             try:
                 ev = SEEvent(
                     gene=g(fields, "geneSymbol").strip('"'),
@@ -170,8 +175,8 @@ def parse_se_table(path: str) -> list[SEEvent]:
                     sjc1=_ivec(g(fields, "SJC_SAMPLE_1")),
                     ijc2=_ivec(g(fields, "IJC_SAMPLE_2")),
                     sjc2=_ivec(g(fields, "SJC_SAMPLE_2")),
-                    inc_form_len=float(g(fields, "IncFormLen", "1") or "1"),
-                    skip_form_len=float(g(fields, "SkipFormLen", "1") or "1"),
+                    inc_form_len=float(g(fields, "IncFormLen")),
+                    skip_form_len=float(g(fields, "SkipFormLen")),
                     inclevel1=_fvec(g(fields, "IncLevel1")),
                     inclevel2=_fvec(g(fields, "IncLevel2")),
                     rmats_dpsi=_fna(g(fields, "IncLevelDifference")),
@@ -179,8 +184,14 @@ def parse_se_table(path: str) -> list[SEEvent]:
                     upstream_ee=int(g(fields, "upstreamEE", "0") or "0"),
                     downstream_es=int(g(fields, "downstreamES", "0") or "0"),
                 )
-            except (ValueError, KeyError):
-                continue
+                if not (0<ev.inc_form_len<math.inf and 0<ev.skip_form_len<math.inf
+                        and len(ev.ijc1)==len(ev.sjc1) and len(ev.ijc2)==len(ev.sjc2)
+                        and 0<=ev.exon_start<ev.exon_end and ev.strand in {"+","-"}
+                        and (math.isnan(ev.rmats_fdr) or 0<=ev.rmats_fdr<=1)
+                        and (math.isnan(ev.rmats_dpsi) or -1<=ev.rmats_dpsi<=1)):
+                    raise ValueError("Invalid rMATS field or count pair")
+            except (ValueError, KeyError) as exc:
+                raise ValueError(f"Malformed row {path}:{line_no}: {exc}") from exc
             events.append(ev)
     return events
 

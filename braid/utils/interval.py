@@ -9,7 +9,8 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import numpy as np
-from numba import njit
+
+from braid._optional import njit
 
 
 class Interval(NamedTuple):
@@ -34,6 +35,11 @@ def merge_intervals(starts: np.ndarray, ends: np.ndarray) -> tuple[np.ndarray, n
         Tuple of (merged_starts, merged_ends).
     """
     n = len(starts)
+    if len(ends) != n:
+        raise ValueError("Unequal interval bounds")
+    for k in range(n):
+        if ends[k] < starts[k] or (k and starts[k]<starts[k-1]):
+            raise ValueError("Reversed or unsorted intervals")
     if n == 0:
         return np.empty(0, dtype=starts.dtype), np.empty(0, dtype=ends.dtype)
 
@@ -73,6 +79,8 @@ def intersect_sorted_intervals(
     Returns:
         Tuple of (intersection_starts, intersection_ends).
     """
+    starts_a, ends_a = merge_intervals(starts_a, ends_a)
+    starts_b, ends_b = merge_intervals(starts_b, ends_b)
     na, nb = len(starts_a), len(starts_b)
     max_out = na + nb
     out_s = np.empty(max_out, dtype=starts_a.dtype)
@@ -114,27 +122,18 @@ def find_overlapping(
         Array of indices into target arrays that overlap the query.
     """
     n = len(target_starts)
-    if n == 0:
+    if len(target_ends) != n or query_end < query_start:
+        raise ValueError("Invalid interval query")
+    if not n or query_start == query_end:
         return np.empty(0, dtype=np.int64)
-
-    # Binary search for first target that could overlap
-    lo, hi = 0, n
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if target_ends[mid] <= query_start:
-            lo = mid + 1
-        else:
-            hi = mid
-
-    result = np.empty(n, dtype=np.int64)
+    # Only starts are sorted. A long early interval may enclose many short ones.
+    limit = np.searchsorted(target_starts, query_end)
+    result = np.empty(limit, dtype=np.int64)
     count = 0
-    for i in range(lo, n):
-        if target_starts[i] >= query_end:
-            break
-        if target_ends[i] > query_start:
+    for i in range(limit):
+        if target_ends[i] > query_start and target_ends[i] > target_starts[i]:
             result[count] = i
             count += 1
-
     return result[:count]
 
 
@@ -192,6 +191,11 @@ def compute_coverage(
     Returns:
         1D array of per-base coverage values for [region_start, region_end).
     """
+    starts, ends = np.asarray(starts), np.asarray(ends)
+    if (starts.ndim != 1 or starts.shape != ends.shape or region_end < region_start
+            or np.any(starts > ends) or (starts.size and
+            (starts.dtype.kind not in "iu" or ends.dtype.kind not in "iu"))):
+        raise ValueError("Expected matching, ordered integer interval bounds")
     if _HAS_NUMBA_COVERAGE:
         try:
             return _numba_coverage_scan(

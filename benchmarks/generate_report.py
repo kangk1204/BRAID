@@ -123,7 +123,7 @@ def plot_comparison_bars(
     bars = ax.bar(x, values, bar_width, color=bar_colors, edgecolor="white", linewidth=0.8)
 
     # Add value labels on top of each bar
-    for bar, val in zip(bars, values):
+    for bar, val in zip(bars, values, strict=True):
         ax.text(
             bar.get_x() + bar.get_width() / 2.0,
             bar.get_height() + 1.0,
@@ -185,7 +185,7 @@ def plot_runtime_comparison(results: dict, output_path: str) -> None:
     )
 
     # Add value labels to the right of each bar
-    for bar, val in zip(bars, runtimes):
+    for bar, val in zip(bars, runtimes, strict=True):
         ax.text(
             bar.get_width() + max(runtimes) * 0.02,
             bar.get_y() + bar.get_height() / 2.0,
@@ -242,7 +242,7 @@ def _plot_memory_comparison(results: dict, output_path: str) -> None:
         color=bar_colors, edgecolor="white", linewidth=0.8,
     )
 
-    for bar, val in zip(bars, memory_values):
+    for bar, val in zip(bars, memory_values, strict=True):
         ax.text(
             bar.get_width() + max(memory_values) * 0.02 if memory_values else 0,
             bar.get_y() + bar.get_height() / 2.0,
@@ -317,7 +317,7 @@ def _plot_grouped_metrics(results: dict, output_path: str) -> None:
     offsets = np.arange(n_metrics) - (n_metrics - 1) / 2.0
 
     for i, (key, label, color) in enumerate(
-        zip(metric_keys, metric_labels, metric_colors)
+        zip(metric_keys, metric_labels, metric_colors, strict=True)
     ):
         values = []
         for name in tool_names:

@@ -826,7 +826,9 @@ def sample_psi_posterior(
     """Draw posterior PSI samples for one event."""
     if n_replicates < 1:
         raise ValueError(f"n_replicates must be >= 1, got {n_replicates}")
-    if inclusion_count < 0 or exclusion_count < 0:
+    if model not in {"poisson", "overdispersed"}:
+        raise ValueError(f"Unknown uncertainty model {model!r}")
+    if not (0 <= inclusion_count < np.inf and 0 <= exclusion_count < np.inf):
         raise ValueError(
             "inclusion_count and exclusion_count must be non-negative, got "
             f"inclusion_count={inclusion_count}, exclusion_count={exclusion_count}"
@@ -900,11 +902,16 @@ def bootstrap_psi(
         )
     if n_replicates < 1:
         raise ValueError(f"n_replicates must be >= 1, got {n_replicates}")
-    if inclusion_count < 0 or exclusion_count < 0:
+    if model not in {"poisson", "overdispersed"}:
+        raise ValueError(f"Unknown uncertainty model {model!r}")
+    if not (0 <= inclusion_count < np.inf and 0 <= exclusion_count < np.inf):
         raise ValueError(
             "inclusion_count and exclusion_count must be non-negative, got "
             f"inclusion_count={inclusion_count}, exclusion_count={exclusion_count}"
         )
+    if not (0 < inc_form_len < np.inf and 0 < skip_form_len < np.inf
+            and 0 < inc_form_len/skip_form_len < np.inf):
+        raise ValueError("Effective form lengths must be positive and finite")
     raw_total = inclusion_count + exclusion_count
     if raw_total == 0:
         return 0.0, 0.0, 0.0, float("nan")
