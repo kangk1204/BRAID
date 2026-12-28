@@ -74,6 +74,11 @@ def add_psi_subparser(subparsers: argparse._SubParsersAction) -> None:
              "(data-integrity mode).",
     )
     parser.add_argument(
+        "--seed-mode", choices=("stream", "event"), default="stream",
+        help="stream replays the original ordered analysis. "
+             "event uses stable per-event seeds across subsets.",
+    )
+    parser.add_argument(
         "--seed", type=int, default=42,
         help="Random seed (default: 42).",
     )
@@ -181,6 +186,10 @@ def run_psi(args: argparse.Namespace) -> None:
         raise ValueError(f"confidence must be in (0, 1), got {args.confidence}")
     if args.replicates < 1:
         raise ValueError(f"replicates must be >= 1, got {args.replicates}")
+    if args.replicates == 1:
+        raise ValueError("replicates must be >= 2 for uncertainty estimation")
+    if getattr(args, "seed_mode", "stream") not in {"stream", "event"}:
+        raise ValueError("Invalid seed_mode")
 
     # --bam is optional in rMATS mode (counts come from the rMATS table); guard
     # against the argparse default of None so a missing --bam is a clear error
@@ -239,6 +248,7 @@ def run_psi(args: argparse.Namespace) -> None:
                 seed=args.seed,
                 sample=sample,
                 use_conformal=getattr(args, "use_conformal", True),
+                seed_mode=getattr(args, "seed_mode", "stream"),
                 conformal_calibrator=conformal_calibrator,
             )
         else:
@@ -279,6 +289,7 @@ def run_psi(args: argparse.Namespace) -> None:
                     n_replicates=args.replicates,
                     confidence_level=args.confidence,
                     seed=args.seed + i,
+                    seed_mode=getattr(args, "seed_mode", "stream"),
                     conformal_calibrator=conformal_calibrator,
                 )
                 all_rep_results.append(rep_results)
@@ -395,6 +406,7 @@ def _bootstrap_per_replicate(
     confidence_level: float = 0.95,
     seed: int = 42,
     conformal_calibrator=None,
+    seed_mode="stream",
 ) -> list:
     """Bootstrap PSI using per-replicate counts from rMATS.
 
@@ -407,10 +419,15 @@ def _bootstrap_per_replicate(
         CONFIDENT_CI_WIDTH_THRESHOLD,
         CONFIDENT_CV_THRESHOLD,
         PSIResult,
+        _validate_draws,
         bootstrap_psi,
     )
-
-    rng = np.random.default_rng(seed)
+    if (not isinstance(replicate_index, (int, np.integer)) or
+            isinstance(replicate_index, (bool, np.bool_)) or replicate_index < 0):
+        raise ValueError("Invalid replicate index")
+    _validate_draws(n_replicates, confidence_level, conformal_calibrator)
+    from braid.target._event_rng import event_seeds
+    next_seed = event_seeds(seed, seed_mode)
     results = []
     n_fallback = 0
 
@@ -441,7 +458,7 @@ def _bootstrap_per_replicate(
             inc, exc,
             n_replicates=n_replicates,
             confidence_level=confidence_level,
-            seed=int(rng.integers(0, 2**31)),
+            seed=next_seed(getattr(ev, "event_id", None)),
             event_type=ev.event_type,
             conformal_calibrator=conformal_calibrator,
             inc_form_len=ev.inc_form_len,
@@ -490,10 +507,10 @@ def _combine_replicate_results(
     """Combine per-replicate PSI results."""
     from scipy.stats import norm
 
-    if not all_rep_results:
-        return []
     if not 0 < confidence_level < 1:
         raise ValueError("Invalid confidence level")
+    if not all_rep_results:
+        return []
     z = float(norm.ppf(1 - (1 - confidence_level) / 2))
     by_rep = []
     for rep in all_rep_results:
@@ -508,6 +525,10 @@ def _combine_replicate_results(
                (base_r.gene,base_r.chrom,base_r.event_type,base_r.event_start,base_r.event_end)
                for r in group):
             raise ValueError(f"Replicate identity conflict for {key}")
+        for r in group:
+            if not (0 <= r.psi <= 1 and 0 <= r.ci_low <= r.ci_high <= 1
+                    and 0 <= r.inclusion_count < np.inf and 0 <= r.exclusion_count < np.inf):
+                raise ValueError(f"Invalid replicate values for {key}")
         valid = [r for r in group if r.inclusion_count + r.exclusion_count > 0]
         if len(valid) < 2:
             combined.append(valid[0] if valid else base_r)

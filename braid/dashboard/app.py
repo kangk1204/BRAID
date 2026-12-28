@@ -42,16 +42,9 @@ def main() -> None:
     # Load data
     from braid.dashboard.data_loader import load_events, load_gtf_transcripts
 
-    @st.cache_data
-    def _load_events(path: str):  # type: ignore[no-untyped-def]
-        return load_events(path)
-
-    @st.cache_data
-    def _load_transcripts(path: str):  # type: ignore[no-untyped-def]
-        return load_gtf_transcripts(path)
-
-    events_df = _load_events(args.events_tsv)
-    transcripts_df = _load_transcripts(args.gtf)
+    # Input files can be replaced in place between Streamlit reruns.
+    events_df = load_events(args.events_tsv)
+    transcripts_df = load_gtf_transcripts(args.gtf)
 
     # Sidebar navigation
     st.sidebar.title("BRAID")

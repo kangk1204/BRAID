@@ -323,6 +323,11 @@ def add_differential_subparser(subparsers: argparse._SubParsersAction) -> None:
              "(data-integrity mode).",
     )
     parser.add_argument(
+        "--seed-mode", choices=("stream", "event"), default="stream",
+        help="stream replays the original ordered analysis. "
+             "event uses stable per-event seeds across subsets.",
+    )
+    parser.add_argument(
         "--seed", type=int, default=42,
         help="Random seed (default: 42).",
     )
@@ -352,6 +357,10 @@ def run_differential(args: argparse.Namespace) -> None:
 
     if args.replicates < 1:
         raise ValueError(f"replicates must be >= 1, got {args.replicates}")
+    if args.replicates == 1:
+        raise ValueError("replicates must be >= 2 for uncertainty estimation")
+    if getattr(args, "seed_mode", "stream") not in {"stream", "event"}:
+        raise ValueError("Invalid seed_mode")
     if not 0.0 < args.confidence < 1.0:
         raise ValueError(f"confidence must be in (0, 1), got {args.confidence}")
     fdr_threshold = getattr(args, "fdr", 0.05)
@@ -436,7 +445,8 @@ def run_differential(args: argparse.Namespace) -> None:
     alpha = 1.0 - args.confidence
     from statistics import NormalDist
     z = NormalDist().inv_cdf(1 - alpha / 2) if calibrator else None
-    rng = np.random.default_rng(args.seed)
+    from braid.target._event_rng import event_seeds
+    next_seed = event_seeds(args.seed, getattr(args, "seed_mode", "stream"))
     results = []
 
     # Direction: by default control = rMATS sample_1 (--b1) and ΔPSI = sample_1 -
@@ -491,7 +501,7 @@ def run_differential(args: argparse.Namespace) -> None:
         # never excludes zero, so genuine large effects would be missed. Biological
         # replicate heterogeneity is represented by resampling the rMATS replicate
         # count vectors when they are complete in both groups.
-        group_rng = np.random.default_rng(int(rng.integers(0, 2**31)))
+        group_rng = np.random.default_rng(next_seed(ev.event_id))
 
         # ΔPSI posterior. Convention: sample_1 - sample_2 (control - treatment),
         # matching rMATS IncLevelDifference (IncLevel1 - IncLevel2), so that

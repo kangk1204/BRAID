@@ -5,9 +5,13 @@ Loads events TSV and GTF files into pandas DataFrames for visualization.
 
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+
+from braid.output_safety import csv_restore
 
 # Columns the dashboard components address directly (lowercase ``analyze``
 # schema). ``braid psi``/``braid differential`` emit a different dialect
@@ -30,7 +34,22 @@ def load_events(events_path: str | Path) -> pd.DataFrame:
             dashboard requires (e.g. a ``braid psi`` or ``braid differential``
             output, which use a different schema, was supplied).
     """
-    df = pd.read_csv(events_path, sep="\t")
+    with open(events_path, encoding="utf-8-sig", newline="") as fh:
+        rows = csv.reader(fh, delimiter="\t", strict=True)
+        header = next(rows, [])
+        if len(set(header)) != len(header) or "" in header:
+            raise ValueError("Empty or duplicate event column")
+        records = []
+        for i, row in enumerate(rows, 2):
+            if len(row) != len(header):
+                raise ValueError(f"Wrong event column count at row {i}")
+            records.append(row)
+    df = pd.DataFrame(records, columns=header, dtype=str)
+    for col in ("gene_id", "event_id", "chrom", "inclusion_transcripts", "exclusion_transcripts"):
+        if col in df:
+            df[col] = df[col].map(csv_restore)
+    if "event_id" in df and (not df.event_id.is_unique or df.event_id.eq("").any()):
+        raise ValueError("Missing or duplicate event ID")
 
     missing = [c for c in _REQUIRED_DASHBOARD_COLUMNS if c not in df.columns]
     if missing:
@@ -46,14 +65,15 @@ def load_events(events_path: str | Path) -> pd.DataFrame:
         "inclusion_count", "exclusion_count", "total_reads",
         "ci_low", "ci_high", "ci_width", "confidence_score",
     ]
-    for col in numeric_cols:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    # Convert PSI (may contain "NA")
-    if "psi" in df.columns:
-        df["psi"] = pd.to_numeric(df["psi"], errors="coerce")
-
+    for col in ["psi", *numeric_cols]:
+        if col in df:
+            x = pd.to_numeric(df[col].replace({"NA": np.nan, "": np.nan}), errors="raise")
+            if np.isinf(x).any() or (col in {"psi", "ci_low", "ci_high", "ci_width"} and
+                                    not x.dropna().between(0, 1).all()):
+                raise ValueError(f"Invalid {col} value")
+            df[col] = x
+    if "ci_low" in df and "ci_high" in df and (df.ci_low > df.ci_high).any():
+        raise ValueError("Inverted interval")
     return df
 
 
@@ -69,7 +89,7 @@ def load_gtf_transcripts(gtf_path: str | Path) -> pd.DataFrame:
     """
     transcripts: dict[str, dict] = {}
 
-    with open(gtf_path) as fh:
+    with open(gtf_path, encoding="utf-8-sig") as fh:
         for line in fh:
             if line.startswith("#"):
                 continue
@@ -103,6 +123,12 @@ def load_gtf_transcripts(gtf_path: str | Path) -> pd.DataFrame:
             if not tid:
                 continue
 
+            if tid in transcripts:
+                prior = transcripts[tid]
+                if (chrom != prior["chrom"] or strand != prior["strand"] or
+                        (gid and prior["gene_id"] and gid != prior["gene_id"])):
+                    raise ValueError(f"Conflicting locus for transcript {tid}")
+                prior["gene_id"] = gid or prior["gene_id"]
             if feature_type == "transcript":
                 if tid not in transcripts:
                     transcripts[tid] = {
