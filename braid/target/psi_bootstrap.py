@@ -426,15 +426,15 @@ def _resolve_native_calibration_schedule(
             "base_scale", OVERDISPERSED_COUNT_SCALE if base_scale is None else base_scale
         )
         labels = {s[2] for s in SUPPORT_BIN_LABELS}
-        for field, mapping in calibration_schedule.items():
-            if field.endswith("_by_bin"):
+        for key, mapping in calibration_schedule.items():
+            if key.endswith("_by_bin"):
                 if not isinstance(mapping, dict) or not mapping.keys() <= labels:
-                    raise ValueError(f"Invalid support bin in {field}")
+                    raise ValueError(f"Invalid support bin in {key}")
                 for v in mapping.values():
                     if (not 0 <= float(v) < np.inf or
-                            (field in {"scale_by_bin", "interval_inflation_by_bin",
-                                       "audit_interval_factor_by_bin"} and float(v) == 0)):
-                        raise ValueError(f"Invalid coefficient in {field}")
+                            (key in {"scale_by_bin", "interval_inflation_by_bin",
+                                     "audit_interval_factor_by_bin"} and float(v) == 0)):
+                        raise ValueError(f"Invalid coefficient in {key}")
     if base_scale is not None and not 0 < float(base_scale) < np.inf:
         raise ValueError("base_scale must be positive and finite")
     schedule = _default_native_calibration_schedule(
