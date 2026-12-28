@@ -94,12 +94,12 @@ def main() -> None:
     circ_tsv = f"{DB}/meta/gse54651_circadian_positive_events.tsv"
     datasets = [
         dict(name="TRA2", swap=True, rmats_se=f"{DB}/GSE59335/rmats/SE.MATS.JC.txt",
-             targets=H.load_targets(f"{DB}/GSE59335/targets/validated_events.tsv",
+             targets=H.measured_targets(f"{DB}/GSE59335/targets/validated_events.tsv",
                                     f"{DB}/GSE59335/targets/failed_events.tsv")),
         dict(name="Circ", swap=True, rmats_se=f"{DB}/GSE54651/rmats/SE.MATS.JC.txt",
              targets=H.load_circadian_targets(circ_tsv), incls=load_circ_incl(circ_tsv)),
         dict(name="PC3E", swap=False, rmats_se=f"{DB}/SRS354082/rmats/SE.MATS.JC.txt",
-             targets=H.load_targets(f"{DB}/meta/rmats_pc3e_gs689_positive_events.tsv", None)),
+             targets=H.measured_targets(f"{DB}/meta/rmats_pc3e_gs689_positive_events.tsv", None)),
     ]
     cols = [collect(c) for c in datasets]
     P = {k: np.concatenate([c[k] for c in cols]) for k in cols[0]}

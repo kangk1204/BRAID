@@ -37,6 +37,8 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import head_to_head_coverage as H  # noqa: E402
+from braid.atomic import atomic_open  # noqa: E402
+from braid.target._alignment import checked_bounds, numeric  # noqa: E402
 
 Z95 = 1.959963984540054
 ALPHA = 0.05
@@ -55,21 +57,14 @@ def wilson(k: int, n: int, z: float = Z95) -> tuple[float, float, float]:
 
 
 def load_majiq(tsv: str) -> list[dict]:
-    with open(tsv) as f:
-        lines = [ln for ln in f if not ln.startswith("#")]
-    return list(csv.DictReader(lines, delimiter="\t"))
+    return H.load_majiq_rows(tsv)
 
 
-def load_real_betas(intervals_tsv: str, truth_tsv: str):
-    iv: dict[int, tuple[float, float]] = {}
-    with open(intervals_tsv) as f:
-        for r in csv.DictReader(f, delimiter="\t"):
-            iv[int(r["key"][2:])] = (float(r["low_0.95"]), float(r["high_0.95"]))
-    tru: dict[int, float] = {}
-    with open(truth_tsv) as f:
-        for r in csv.DictReader(f, delimiter="\t"):
-            tru[int(r["key"][2:])] = float(r["truth"])
-    return iv, tru
+def load_real_betas(intervals_tsv: str, truth_tsv: str, digests=None):
+    records = H.bound_betas(intervals_tsv, digests, truth_tsv)
+    iv = {i: (float(r["low_0.95"]), float(r["high_0.95"]))
+          for i, r in enumerate(records)}
+    return iv, {i: float(r["truth"]) for i, r in enumerate(records)}
 
 
 def _real_betas_interval_for_target(
@@ -103,32 +98,9 @@ def load_circ_incl(tsv: str) -> list[tuple[int, int]]:
     return out
 
 
-def majiq_interval(target, incl, kind, maj_rows, g1, g2):
-    """(center, low, high) MAJIQ 95% CI oriented g1 - g2; None if unmatched/empty."""
-    chrom = target.chrom
-    best, best_cov = None, -1.0
-    for m in maj_rows:
-        if H._norm_chrom(m["seqid"]) != chrom:
-            continue
-        hit = False
-        if kind == "exon":
-            # MAJIQ is matched at the cassette-exon level (the LSV other-exon equals the
-            # target cassette exon). A junction-level SE-aware variant was evaluated but
-            # rejected: requiring a MAJIQ junction to hit a cassette inclusion junction
-            # grew the matched set (62->82 on TRA2) yet DROPPED MAJIQ-vs-RT-PCR
-            # orientation (0.81->0.64), i.e. a matched junction coordinate does not
-            # guarantee the row's PSI is the cassette-inclusion PSI. The cassette-exon
-            # match keeps orientation-correct events; MAJIQ therefore resolves a subset.
-            hit = (abs(int(m["other_exon_start"]) - target.exon_start) <= COORD_TOL
-                   and abs(int(m["other_exon_end"]) - target.exon_end) <= COORD_TOL)
-        else:  # junction: MAJIQ junction (start,end) ~ inclusion junction (lo,hi)
-            jlo, jhi = sorted((int(m["start"]), int(m["end"])))
-            hit = abs(jlo - incl[0]) <= JUNC_TOL and abs(jhi - incl[1]) <= JUNC_TOL
-        if hit:
-            cov = float(m[f"{g1}_raw_coverage"]) + float(m[f"{g2}_raw_coverage"])
-            if cov > best_cov:
-                best_cov, best = cov, m
-    if best is None or best_cov <= 0:
+def majiq_interval(target, incl, kind, maj_rows, g1, g2, *, event=None):
+    best = H.select_majiq(target, incl, kind, maj_rows, g1, g2, event=event)
+    if best is None:
         return None
     center = float(best[f"{g1}_raw_psi_mean"]) - float(best[f"{g2}_raw_psi_mean"])
     half = Z95 * float(best["dpsi_std"])
@@ -140,7 +112,7 @@ def run_dataset(cfg) -> dict:
     incls = cfg.get("incls") or [None] * len(targets)
     events = H.parse_se_table(cfg["rmats_se"])
     maj_rows = load_majiq(cfg["majiq_tsv"])
-    real_iv, real_tru = load_real_betas(cfg["betas_iv"], cfg["betas_truth"])
+    real_iv, real_tru = load_real_betas(cfg["betas_iv"], cfg["betas_truth"], H.expected_digests(events, targets, cfg["swap"]))
     g1, g2 = cfg["majiq_groups"]
     rng = np.random.default_rng(7)
 
@@ -149,9 +121,9 @@ def run_dataset(cfg) -> dict:
     full = {k: [] for k in ("pts", "trs", "sup", "blo", "bhi", "rlo", "rhi", "gene")}
     n_majiq = 0
     ev_idx = -1
-    for t, incl in zip(targets, incls):
+    for t, incl in zip(targets, incls, strict=True):
         ev = H.match_event(t, events)
-        mi = majiq_interval(t, incl, cfg["kind"], maj_rows, g1, g2)
+        mi = majiq_interval(t, incl, cfg["kind"], maj_rows, g1, g2, event=ev)
         if mi is not None:
             n_majiq += 1
         if ev is None:
@@ -165,6 +137,7 @@ def run_dataset(cfg) -> dict:
         )
         m, std, _lo, _hi = H.beta_interval(ec, ALPHA, 0.5, rng)
         rm_mean, rm_se, rmlo, rmhi = H.rmats_interval(ec, ALPHA)
+        rmlo, rmhi = max(-1.0, rmlo), min(1.0, rmhi)
         # FULL rMATS-matched set (MAJIQ not required)
         full["pts"].append(m)
         full["trs"].append(t.dpsi_rtpcr)
@@ -199,11 +172,14 @@ def run_dataset(cfg) -> dict:
 
 
 def cov_row(lo, hi, truth):
+    lo, hi, truth = checked_bounds(lo, hi, truth)
+    if not len(truth):
+        raise ValueError("Empty paired coverage input")
     k = int(np.sum((truth >= lo) & (truth <= hi)))
     p, wlo, u = wilson(k, truth.size)
     width = float(np.mean(hi - lo))
     iscore = float(np.mean([H.interval_score(y, a, b, ALPHA)
-                            for y, a, b in zip(truth, lo, hi)]))
+                            for y, a, b in zip(truth, lo, hi, strict=True)]))
     return p, wlo, u, width, iscore
 
 
@@ -227,19 +203,22 @@ def method_stats(A) -> dict:
 def method_flags(A):
     """Per-event coverage boolean arrays for all four methods on set A."""
     truth = A["trs"]
+    pairs = {}
+    for key, prefix in [("MAJIQ", "m"), ("betAS", "b"), ("rMATS", "r")]:
+        lo, hi, y = checked_bounds(A[prefix+"lo"], A[prefix+"hi"], truth)
+        pairs[key] = (lo <= y) & (y <= hi)
     clo, chi = conformal(A)
-    return {
-        "MAJIQ": (truth >= A["mlo"]) & (truth <= A["mhi"]),
-        "betAS": (truth >= A["blo"]) & (truth <= A["bhi"]),
-        "rMATS": (truth >= A["rlo"]) & (truth <= A["rhi"]),
-        "BRAID-conformal": (truth >= clo) & (truth <= chi),
-    }
+    lo, hi, y = checked_bounds(clo, chi, truth)
+    pairs["BRAID-conformal"] = (lo <= y) & (y <= hi)
+    return pairs
 
 
 def mcnemar_exact(a, b):
     """Exact (binomial) McNemar for paired coverage flags. Returns (b01, c10, p)."""
-    a = np.asarray(a, bool)
-    b = np.asarray(b, bool)
+    a, b = numeric(a, b)
+    if not len(a) or not np.isin(a, [0, 1]).all() or not np.isin(b, [0, 1]).all():
+        raise ValueError("McNemar requires paired binary observations")
+    a, b = a.astype(bool), b.astype(bool)
     n01 = int(np.sum(a & ~b))   # a covers, b misses
     n10 = int(np.sum(~a & b))   # a misses, b covers
     nd = n01 + n10
@@ -266,14 +245,14 @@ def print_block(title, A):
 
 
 def main() -> None:
-    os.chdir(os.path.dirname(os.path.dirname(_HERE)))
-    DB = "data/public_benchmarks"
-    BH = "benchmarks/headtohead"
-    circ_tsv = "data/public_benchmarks/meta/gse54651_circadian_positive_events.tsv"
+    root = os.path.dirname(os.path.dirname(_HERE))
+    DB = os.path.join(root, "data/public_benchmarks")
+    BH = os.path.join(root, "benchmarks/headtohead")
+    circ_tsv = f"{DB}/meta/gse54651_circadian_positive_events.tsv"
     datasets = [
         dict(name="TRA2 (GSE59335, human)", kind="exon", swap=True,
              rmats_se=f"{DB}/GSE59335/rmats/SE.MATS.JC.txt",
-             targets=H.load_targets(f"{DB}/GSE59335/targets/validated_events.tsv",
+             targets=H.measured_targets(f"{DB}/GSE59335/targets/validated_events.tsv",
                                     f"{DB}/GSE59335/targets/failed_events.tsv"),
              majiq_tsv=f"{DB}/GSE59335/majiq/deltapsi.tsv",
              betas_iv=f"{BH}/tra2_betas_intervals.tsv", betas_truth=f"{BH}/tra2_betas_truth.tsv",
@@ -287,7 +266,7 @@ def main() -> None:
              majiq_groups=("LIVER", "CEREB")),
         dict(name="PC3E/GS689 (SRA, human)", kind="exon", swap=False,
              rmats_se=f"{DB}/SRS354082/rmats/SE.MATS.JC.txt",
-             targets=H.load_targets(f"{DB}/meta/rmats_pc3e_gs689_positive_events.tsv", None),
+             targets=H.measured_targets(f"{DB}/meta/rmats_pc3e_gs689_positive_events.tsv", None),
              majiq_tsv=f"{DB}/SRS354082/majiq/deltapsi.tsv",
              betas_iv=f"{BH}/srs_betas_intervals.tsv", betas_truth=f"{BH}/srs_betas_truth.tsv",
              majiq_groups=("PC3E", "GS689")),
@@ -309,13 +288,11 @@ def main() -> None:
     print("\n" + "=" * 78)
     print_block("POOLED (TRA2 + circadian + PC3E), common 4-method set", pooled)
 
-    # Coverage is a PAIRED design (same events, different methods). Non-overlapping
-    # marginal Wilson CIs are only a conservative proxy; McNemar's exact test is the
-    # correct paired comparison. Also report event/gene clustering (design effect).
     genes = list(pooled["gene"])
     ne, ng = len(genes), len(set(genes))
-    print(f"\nClustering check: {ne} events / {ng} genes "
-          f"(design effect {ne/ng:.2f} → events ≈ independent; pseudoreplication negligible).")
+    print(f"\nPooled data include {ne} events and {ng} distinct gene symbols. "
+          "Repeated genes and shared samples may induce dependence. "
+          "Event-level p-values are descriptive and unadjusted.")
     fl = method_flags(pooled)
     bf = fl["BRAID-conformal"]
     print("Paired McNemar — BRAID-conformal vs each competitor "
@@ -364,9 +341,9 @@ def main() -> None:
                           "methods": pooled_methods, "mcnemar_vs_braid": mcnemar_out},
         "full_rmats_matched": {"n": int(tf.size), "methods": full_out},
     }
-    dest = "benchmarks/results/headtohead_coverage.json"
-    with open(dest, "w") as f:
-        json.dump(out, f, indent=1)
+    dest = os.path.join(root, "benchmarks/results/headtohead_coverage.json")
+    with atomic_open(dest) as f:
+        json.dump(H._json_safe(out), f, indent=1, allow_nan=False)
     print(f"Saved {dest}")
     print("=" * 78)
 

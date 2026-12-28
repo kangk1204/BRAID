@@ -69,7 +69,13 @@ def build_truth_tables() -> dict:
         ["Gene_symbol", "Chr", "Exon_start", "Exon_end"],
     ].copy()
     tra2_negative.columns = ["gene", "chrom", "exon_start", "exon_end"]
-    tra2_negative["delta_psi_rtpcr"] = 0.0
+    tra2_negative["delta_psi_rtpcr"] = pd.NA
+    if __package__:
+        from .headtohead.head_to_head_coverage import reconcile_structures
+    else:
+        from headtohead.head_to_head_coverage import reconcile_structures
+    rows = tra2_positive.fillna("").to_dict(orient="records")
+    tra2_positive = pd.DataFrame(reconcile_structures(rows), columns=tra2_positive.columns)
 
     mouse_positive = _read_sheet("Table S6")
     mouse_positive = mouse_positive.loc[

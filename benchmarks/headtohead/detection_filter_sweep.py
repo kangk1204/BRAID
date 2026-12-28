@@ -71,7 +71,7 @@ OUT_JSON = _HERE / "detection_filter_sweep.json"
 # Per-event table, reusing H's exact matched-row construction (swap_groups=True)
 # --------------------------------------------------------------------------
 def _normal_cdf(x: float) -> float:
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+    return 0.5 * math.erfc(-x / math.sqrt(2.0))
 
 
 def _two_sided_p(mean: float, std: float) -> float:
@@ -79,7 +79,7 @@ def _two_sided_p(mean: float, std: float) -> float:
     if not math.isfinite(mean) or not math.isfinite(std) or std <= 0:
         return float("nan")
     z = abs(mean) / std
-    return 2.0 * (1.0 - _normal_cdf(z))
+    return 2.0 * _normal_cdf(-z)
 
 
 def _prob_abs_ge(mean: float, std: float, cut: float) -> float:
@@ -88,7 +88,7 @@ def _prob_abs_ge(mean: float, std: float, cut: float) -> float:
         return float("nan")
     hi = (cut - mean) / std
     lo = (-cut - mean) / std
-    return (1.0 - _normal_cdf(hi)) + _normal_cdf(lo)
+    return _normal_cdf(-hi) + _normal_cdf(lo)
 
 
 def _load_betas_meanstd(path: str) -> dict[int, tuple[float, float]]:
@@ -105,7 +105,8 @@ def build() -> dict:
     events = H.parse_se_table(RMATS_SE)
     targets = H.load_targets(VALIDATED, FAILED)
     maj_rows = MJ.load_majiq(MAJIQ_TSV)
-    betas_meanstd = _load_betas_meanstd(BETAS_IV)
+    digests = H.expected_digests(events, targets, True)
+    betas_meanstd = [(float(r["dpsi_mean"]),float(r["dpsi_std"])) for r in H.bound_betas(BETAS_IV, digests)]
     rng = np.random.default_rng(7)
 
     rows: list[dict] = []
@@ -126,12 +127,12 @@ def build() -> dict:
             "bj_mean": float(bj_mean), "bj_std": float(max(bj_std, 1e-6)),
             "rmats_fdr": float(ec.rmats_fdr), "rmats_dpsi": float(ec.rmats_dpsi),
             "rmats_lo": float(r_lo), "rmats_hi": float(r_hi),
-            "_target": t,
+            "_target": t, "_event": ev,
         })
 
     n = len(rows)
     # betAS native 95% interval (real betAS output), keyed by ev row order
-    betas_iv = H._load_betas_intervals(BETAS_IV, n)  # per-level lows/highs/means
+    betas_iv = H._load_betas_intervals(BETAS_IV, n, digests=digests)  # per-level lows/highs/means
     blo, bhi, bmean = betas_iv["0.95"]
     for i, r in enumerate(rows):
         bm, bs = betas_meanstd[i]
@@ -144,17 +145,8 @@ def build() -> dict:
     # MAJIQ: match each row's cassette exon to MAJIQ inclusion junctions.
     for r in rows:
         t = r["_target"]
-        es, ee, chrom = t.exon_start, t.exon_end, t.chrom
-        best, best_cov = None, -1.0
-        for m in maj_rows:
-            if H._norm_chrom(m["seqid"]) != chrom:
-                continue
-            if (abs(int(m["other_exon_start"]) - es) <= MJ.COORD_TOL
-                    and abs(int(m["other_exon_end"]) - ee) <= MJ.COORD_TOL):
-                cov = float(m["KD_raw_coverage"]) + float(m["CTRL_raw_coverage"])
-                if cov > best_cov:
-                    best_cov, best = cov, m
-        if best is None or best_cov <= 0:
+        best = H.select_majiq(t, None, "exon", maj_rows, "KD", "CTRL", event=r.pop("_event"))
+        if best is None:
             r["majiq_dpsi"] = float("nan")
             r["majiq_prob"] = float("nan")
             r["majiq_lo"] = float("nan")
@@ -173,7 +165,7 @@ def build() -> dict:
     truths = np.array([r["truth"] for r in rows])
     supports = np.array([r["support"] for r in rows])
     points = np.array([r["bj_mean"] for r in rows])
-    blo_c, bhi_c = H.conformal_crossfit(
+    blo_c, bhi_c = H.mixed_crossfit(
         points, truths, np.ones(n), supports, 0.05, seed=7)
 
     # --- No-TRA2-RT-PCR variants (the realistic "no RT-PCR for this experiment") ---
@@ -209,7 +201,7 @@ def build() -> dict:
 # --------------------------------------------------------------------------
 def _cov(rows: list[dict], lo_key: str, hi_key: str) -> float:
     ok = [(r["truth"] >= r[lo_key]) and (r["truth"] <= r[hi_key])
-          for r in rows if math.isfinite(r[lo_key]) and math.isfinite(r[hi_key])]
+          for r in rows if math.isfinite(r["truth"]) and math.isfinite(r[lo_key]) and math.isfinite(r[hi_key])]
     return float(np.mean(ok)) if ok else float("nan")
 
 
@@ -227,7 +219,7 @@ def analysis_a(rows: list[dict]) -> dict:
     out: dict[str, dict] = {}
     for name, c in callers.items():
         conf = [r for r in rows
-                if math.isfinite(r[c["dpsi"]]) and c["sig"](r)
+                if math.isfinite(r["truth"]) and math.isfinite(r[c["dpsi"]]) and c["sig"](r)
                 and abs(r[c["dpsi"]]) >= 0.10]
         out[name] = {
             "n_confident": len(conf),
@@ -250,7 +242,7 @@ def analysis_a(rows: list[dict]) -> dict:
 
 
 def full_panel_coverage(rows: list[dict]) -> dict:
-    """Coverage + mean width of every interval on the full matched panel (n = 112)."""
+    """Coverage + mean width of every interval on the measured panel."""
     variants = {
         "rMATS_native": ("rmats_lo", "rmats_hi"),
         "betAS_native": ("betas_lo", "betas_hi"),
@@ -261,7 +253,7 @@ def full_panel_coverage(rows: list[dict]) -> dict:
     }
     out: dict[str, dict] = {}
     for name, (lo, hi) in variants.items():
-        usable = [r for r in rows if math.isfinite(r[lo]) and math.isfinite(r[hi])]
+        usable = [r for r in rows if math.isfinite(r["truth"]) and math.isfinite(r[lo]) and math.isfinite(r[hi])]
         out[name] = {
             "n": len(usable),
             "coverage": _cov(usable, lo, hi),
@@ -411,7 +403,7 @@ def main() -> None:
 
     # ---- stdout summary ----
     print(f"TRA2 panel: n={data['n']}  positives={data['n_pos']}  negatives={data['n_neg']}")
-    print("\nFull-panel coverage of RT-PCR truth (n=112; nominal 0.95):")
+    print("\nCoverage of measured RT-PCR outcomes (nominal 0.95):")
     print(f"  {'interval':32} {'n':>4} {'cov':>6} {'width':>6}")
     for name, v in fp.items():
         print(f"  {name:32} {v['n']:>4d} {v['coverage']:>6.3f} {v['mean_width']:>6.3f}")

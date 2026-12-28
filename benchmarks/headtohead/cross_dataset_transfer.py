@@ -31,12 +31,16 @@ from braid.target.conformal import (  # noqa: E402
 )
 
 
-def build_arrays(rmats_se, targets, *, swap_groups, seed=7):
+def build_arrays(rmats_se, targets, *, swap_groups, seed=7, digests=None):
     """Return (points, truths, supports) ΔPSI arrays for a dataset."""
     events = H.parse_se_table(rmats_se)
     rng = np.random.default_rng(seed)
     pts, trs, sup = [], [], []
     for t in targets:
+        if not t.is_positive:
+            continue
+        if not np.isfinite(t.dpsi_rtpcr):
+            raise ValueError('Missing numerical endpoint')
         ev = H.match_event(t, events)
         if ev is None:
             continue
@@ -44,6 +48,8 @@ def build_arrays(rmats_se, targets, *, swap_groups, seed=7):
         if (ec.a_c + ec.b_c) < 1 or (ec.a_t + ec.b_t) < 1:
             continue
         m, _s, _lo, _hi = H.beta_interval(ec, 0.05, 0.5, rng)
+        if digests is not None:
+            digests.append(H.source_digest(ev, swap_groups))
         pts.append(m)
         trs.append(t.dpsi_rtpcr)
         sup.append(ec.total_support)
@@ -78,10 +84,10 @@ def cov_width(low, high, truth):
     return cov, width
 
 
-def betas_baseline(betas_tsv, truths):
+def betas_baseline(betas_tsv, truths, *, digests=None):
     """cov@95 / width@95 of the real-betAS intervals on a dataset (row-order keyed)."""
     n = truths.size
-    bi = H._load_betas_intervals(betas_tsv, n)
+    bi = H._load_betas_intervals(betas_tsv, n, digests=digests)
     lo, hi, _ = bi["0.95"]
     return cov_width(lo, hi, truths)
 
@@ -98,11 +104,12 @@ def main() -> None:
     ap.add_argument("--alpha", type=float, default=0.05)
     args = ap.parse_args()
 
-    tra2_t = H.load_targets(args.tra2_validated, args.tra2_failed)
+    tra2_t = H.measured_targets(args.tra2_validated, args.tra2_failed)
     circ_t = H.load_circadian_targets(args.circ_tsv)
 
-    pt_a, tr_a, su_a = build_arrays(args.tra2_se, tra2_t, swap_groups=True)
-    pt_b, tr_b, su_b = build_arrays(args.circ_se, circ_t, swap_groups=True)
+    ids_a, ids_b = [], []
+    pt_a, tr_a, su_a = build_arrays(args.tra2_se, tra2_t, swap_groups=True, digests=ids_a)
+    pt_b, tr_b, su_b = build_arrays(args.circ_se, circ_t, swap_groups=True, digests=ids_b)
 
     lvl = 1 - args.alpha
     print(f"\n{'='*78}")
@@ -117,7 +124,7 @@ def main() -> None:
     lo, hi = apply_abs_conformal(pt_b, su_b, qg, qb)
     c, w = cov_width(lo, hi, tr_b)
     print(f"{'TRA2 -> Circadian':<26}{'conformal-abs (transfer)':<22}{c:>10.3f}{w:>9.3f}")
-    cb, wb = betas_baseline(args.circ_betas, tr_b)
+    cb, wb = betas_baseline(args.circ_betas, tr_b, digests=ids_b)
     print(f"{'(on Circadian)':<26}{'betAS(real, no-fit)':<22}{cb:>10.3f}{wb:>9.3f}")
 
     # Circadian -> TRA2
@@ -125,7 +132,7 @@ def main() -> None:
     lo2, hi2 = apply_abs_conformal(pt_a, su_a, qg2, qb2)
     c2, w2 = cov_width(lo2, hi2, tr_a)
     print(f"{'Circadian -> TRA2':<26}{'conformal-abs (transfer)':<22}{c2:>10.3f}{w2:>9.3f}")
-    cb2, wb2 = betas_baseline(args.tra2_betas, tr_a)
+    cb2, wb2 = betas_baseline(args.tra2_betas, tr_a, digests=ids_a)
     print(f"{'(on TRA2)':<26}{'betAS(real, no-fit)':<22}{cb2:>10.3f}{wb2:>9.3f}")
     print(f"{'='*78}")
     print("global conformal-abs half-widths:  "

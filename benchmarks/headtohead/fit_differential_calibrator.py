@@ -48,7 +48,7 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
-    tra2_t = H.load_targets(args.tra2_validated, args.tra2_failed)
+    tra2_t = H.measured_targets(args.tra2_validated, args.tra2_failed)
     circ_t = H.load_circadian_targets(args.circ_tsv)
     pa, ta, sa = build_arrays(args.tra2_se, tra2_t, swap_groups=True)
     pb, tb, sb = build_arrays(args.circ_se, circ_t, swap_groups=True)

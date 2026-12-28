@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
 import sys
 from datetime import datetime, timezone
@@ -23,7 +22,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from docx import Document
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -84,7 +82,6 @@ def _save_all(fig: plt.Figure, stem: Path) -> dict[str, str]:
 
 
 def _load_benchmark_rows() -> dict[str, list[dict[str, object]]]:
-    os.chdir(ROOT)
     db = ROOT / "data" / "public_benchmarks"
     bh = ROOT / "benchmarks" / "headtohead"
     circ_tsv = db / "meta" / "gse54651_circadian_positive_events.tsv"
@@ -96,7 +93,7 @@ def _load_benchmark_rows() -> dict[str, list[dict[str, object]]]:
             "kind": "exon",
             "swap": True,
             "rmats_se": str(db / "GSE59335" / "rmats" / "SE.MATS.JC.txt"),
-            "targets": H.load_targets(
+            "targets": H.measured_targets(
                 str(db / "GSE59335" / "targets" / "validated_events.tsv"),
                 str(db / "GSE59335" / "targets" / "failed_events.tsv"),
             ),
@@ -126,7 +123,7 @@ def _load_benchmark_rows() -> dict[str, list[dict[str, object]]]:
             "kind": "exon",
             "swap": False,
             "rmats_se": str(db / "SRS354082" / "rmats" / "SE.MATS.JC.txt"),
-            "targets": H.load_targets(str(pc3e_truth), None),
+            "targets": H.measured_targets(str(pc3e_truth), None),
             "majiq_tsv": str(db / "SRS354082" / "majiq" / "deltapsi.tsv"),
             "betas_iv": str(bh / "srs_betas_intervals.tsv"),
             "betas_truth": str(bh / "srs_betas_truth.tsv"),
@@ -178,30 +175,24 @@ _CANONICAL_DATASET = {
 
 
 def _reconcile_with_canonical(coverage_df: pd.DataFrame) -> pd.DataFrame:
-    """Overwrite coverage/width/interval-score/Wilson from the canonical head-to-head
-    JSON so Figure 2, its source workbook, and Table 1 (which reads this workbook)
-    share one source of truth instead of an independent recomputation."""
+    """Require an independent match. Stale summaries must never replace observations."""
     canon = json.loads(_HEADTOHEAD_JSON.read_text(encoding="utf-8"))
-    out = coverage_df.copy()
-    for idx, row in out.iterrows():
-        ds_key = _CANONICAL_DATASET.get(str(row["dataset"]))
-        if ds_key is None:
-            continue
-        node = (canon["pooled_common"] if ds_key == "pooled_common"
-                else canon["datasets"].get(ds_key))
-        m = (node or {}).get("methods", {}).get(str(row["method"]))
-        if not m:
-            continue
-        n = int(row["n"])
-        out.at[idx, "coverage"] = float(m["coverage"])
-        out.at[idx, "covered"] = int(round(float(m["coverage"]) * n))
-        out.at[idx, "mean_width"] = float(m["width"])
-        out.at[idx, "interval_score"] = float(m["iscore"])
-        wilson = m.get("wilson95")
-        if wilson:
-            out.at[idx, "wilson_low"] = float(wilson[0])
-            out.at[idx, "wilson_high"] = float(wilson[1])
-    return out
+    if coverage_df.empty or coverage_df.duplicated(["dataset", "method"]).any():
+        raise ValueError("Missing or duplicate coverage rows")
+    for row in coverage_df.itertuples():
+        ds_key = _CANONICAL_DATASET.get(row.dataset)
+        node = (canon.get("pooled_common") if ds_key == "pooled_common"
+                else canon.get("datasets", {}).get(ds_key))
+        m = (node or {}).get("methods", {}).get(row.method)
+        if not m or node.get("n" if ds_key == "pooled_common" else "n_common") != row.n:
+            raise ValueError(f"Missing method or stale sample size for {row.dataset}/{row.method}")
+        expected = [row.coverage, row.mean_width, row.interval_score, row.wilson_low, row.wilson_high]
+        observed = [m["coverage"], m["width"], m["iscore"], *m["wilson95"]]
+        if (len(observed) != 5 or not np.isfinite(observed).all()
+                or not np.allclose(expected, observed, rtol=0, atol=1e-11)
+                or abs(row.covered - row.n * row.coverage) > 1e-10):
+            raise ValueError(f"Stale benchmark statistics for {row.dataset}/{row.method}")
+    return coverage_df.copy()
 
 
 def _pooled_rows(coverage_df: pd.DataFrame) -> pd.DataFrame:
@@ -249,7 +240,7 @@ def _plot_panel_a(
         for dataset in DATASET_ORDER
     ]
     ax.set_yticks(y_positions, labels)
-    ax.set_xlim(0.30, 1.02)
+    ax.set_xlim(0.0, 1.02)
     ax.set_ylim(len(DATASET_ORDER) - 0.5, -0.5)
     ax.set_xlabel("Coverage of RT-PCR ΔPSI", fontsize=7)
     ax.set_title(title, fontsize=8.5, fontweight="bold")
@@ -303,7 +294,7 @@ def _plot_panel_c(ax: plt.Axes, pooled_df: pd.DataFrame, title: str) -> None:
     ax.set_ylabel("Coverage", fontsize=7)
     ax.set_title(title, fontsize=8.5, fontweight="bold")
     ax.tick_params(axis="both", labelsize=6.5)
-    ax.set_ylim(0.45, 1.02)
+    ax.set_ylim(0.0, 1.02)
     ax.set_xlim(
         float(pooled_df["mean_width"].min()) - 0.06,
         float(pooled_df["mean_width"].max()) + 0.12,
@@ -345,6 +336,7 @@ def _write_source_data(
 
 
 def _write_legend() -> None:
+    from docx import Document
     doc = Document()
     doc.add_paragraph(
         "Figure 2. RT-PCR benchmark of calibrated Delta PSI intervals."
@@ -365,6 +357,7 @@ def _write_manifest(
     outputs: dict[str, dict[str, str]],
     coverage_df: pd.DataFrame,
     pooled_df: pd.DataFrame,
+    canonical_hash: str,
 ) -> None:
     files = {
         "source_data": str(SOURCE_XLSX.relative_to(ROOT)),
@@ -393,15 +386,9 @@ def _write_manifest(
         "source_data": str(SOURCE_XLSX.relative_to(ROOT)),
         "legend_docx": str(LEGEND_DOCX.relative_to(ROOT)),
         "panel_claims": {
-            "A": (
-                "BRAID-conformal reaches nominal coverage on each dataset and "
-                "on the pooled common set."
-            ),
-            "B": "BRAID-conformal has the lowest pooled interval score.",
-            "C": (
-                "BRAID-conformal is wider than sampling-only intervals but "
-                "reaches nominal coverage."
-            ),
+            "A": "Empirical coverage against measured RT-PCR outcomes by dataset.",
+            "B": "Interval scores on the pooled intersection.",
+            "C": "Mean interval width versus coverage on the same intersection.",
         },
         "transformations": [
             "Matched rMATS, MAJIQ, betAS, and BRAID intervals to the same RT-PCR target events.",
@@ -412,6 +399,7 @@ def _write_manifest(
             "Used pooled common four-method events for panels B and C.",
         ],
         "validation": {
+            "comparison_sha256": canonical_hash,
             "panel_A_rows": int(len(coverage_df)),
             "panel_BC_rows": int(len(pooled_df)),
             "pooled_n": int(pooled_df["n"].iloc[0]),
@@ -431,8 +419,8 @@ def _write_manifest(
                 "exclude events missing a MAJIQ match."
             ),
             (
-                "The MAJIQ interval is reconstructed from posterior mean and "
-                "standard deviation, matching the manuscript methods."
+                "The historical MAJIQ interval uses the raw group PSI difference and "
+                "posterior standard deviation. The revised study uses a separate estimator."
             ),
         ],
     }
@@ -467,6 +455,7 @@ def build() -> dict[str, object]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     PAPER_FIGURE_DIR.mkdir(parents=True, exist_ok=True)
     datasets = _load_benchmark_rows()
+    canonical_hash = _sha256(_HEADTOHEAD_JSON)
     coverage_df = _reconcile_with_canonical(_coverage_rows(datasets))
     pooled_df = _pooled_rows(coverage_df)
     _write_source_data(coverage_df, pooled_df, datasets)
@@ -523,7 +512,9 @@ def build() -> dict[str, object]:
         )
 
     _write_validation(coverage_df, pooled_df, outputs)
-    _write_manifest(outputs, coverage_df, pooled_df)
+    if canonical_hash != _sha256(_HEADTOHEAD_JSON):
+        raise ValueError("Comparison changed while plotting")
+    _write_manifest(outputs, coverage_df, pooled_df, canonical_hash)
     return {
         "coverage_rows": int(len(coverage_df)),
         "pooled_rows": int(len(pooled_df)),

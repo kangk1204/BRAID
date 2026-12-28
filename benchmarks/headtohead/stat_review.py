@@ -40,23 +40,23 @@ def collect(cfg):
     incls = cfg.get("incls") or [None] * len(targets)
     events = H.parse_se_table(cfg["rmats_se"])
     maj_rows = C.load_majiq(cfg["majiq_tsv"])
-    real_iv, real_tru = C.load_real_betas(cfg["betas_iv"], cfg["betas_truth"])
+    real_iv, real_tru = C.load_real_betas(cfg["betas_iv"], cfg["betas_truth"], H.expected_digests(events, targets, cfg["swap"]))
     g1, g2 = cfg["majiq_groups"]
     rng = np.random.default_rng(7)
     rows = []
     ev_idx = -1
-    for t, incl in zip(targets, incls):
+    for t, incl in zip(targets, incls, strict=True):
         ev = H.match_event(t, events)
-        mi = C.majiq_interval(t, incl, cfg["kind"], maj_rows, g1, g2)
+        mi = C.majiq_interval(t, incl, cfg["kind"], maj_rows, g1, g2, event=ev)
         if ev is None:
             continue
         ec = H.event_counts(ev, normalize=True, swap_groups=cfg["swap"])
         if (ec.a_c + ec.b_c) < 1 or (ec.a_t + ec.b_t) < 1:
             continue
         ev_idx += 1
-        if mi is None or ev_idx not in real_iv:
-            continue
-        if abs(real_tru.get(ev_idx, 1e9) - t.dpsi_rtpcr) > 1e-3:
+        if not abs(real_tru[ev_idx] - t.dpsi_rtpcr) <= 5.01e-6:
+            raise ValueError(f"betAS outcome disagrees at {ev_idx}")
+        if mi is None:
             continue
         m, std, _, _ = H.beta_interval(ec, ALPHA, 0.5, rng)
         rm_mean, rm_se, rmlo, rmhi = H.rmats_interval(ec, ALPHA)
@@ -144,7 +144,7 @@ def main():
     cfgs = [
         dict(name="TRA2", kind="exon", swap=True,
              rmats_se=f"{DB}/GSE59335/rmats/SE.MATS.JC.txt",
-             targets=H.load_targets(f"{DB}/GSE59335/targets/validated_events.tsv",
+             targets=H.measured_targets(f"{DB}/GSE59335/targets/validated_events.tsv",
                                     f"{DB}/GSE59335/targets/failed_events.tsv"),
              majiq_tsv=f"{DB}/GSE59335/majiq/deltapsi.tsv",
              betas_iv=f"{BH}/tra2_betas_intervals.tsv", betas_truth=f"{BH}/tra2_betas_truth.tsv",
@@ -157,7 +157,7 @@ def main():
              majiq_groups=("LIVER", "CEREB")),
         dict(name="PC3E", kind="exon", swap=False,
              rmats_se=f"{DB}/SRS354082/rmats/SE.MATS.JC.txt",
-             targets=H.load_targets(f"{DB}/meta/rmats_pc3e_gs689_positive_events.tsv", None),
+             targets=H.measured_targets(f"{DB}/meta/rmats_pc3e_gs689_positive_events.tsv", None),
              majiq_tsv=f"{DB}/SRS354082/majiq/deltapsi.tsv",
              betas_iv=f"{BH}/srs_betas_intervals.tsv", betas_truth=f"{BH}/srs_betas_truth.tsv",
              majiq_groups=("PC3E", "GS689")),

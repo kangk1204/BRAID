@@ -146,14 +146,14 @@ def datasets_config() -> list[dict]:
     return [
         dict(name="TRA2 (GSE59335, human)", swap=True,
              rmats_se=f"{db}/GSE59335/rmats/SE.MATS.JC.txt",
-             targets=H.load_targets(f"{db}/GSE59335/targets/validated_events.tsv",
+             targets=H.measured_targets(f"{db}/GSE59335/targets/validated_events.tsv",
                                     f"{db}/GSE59335/targets/failed_events.tsv")),
         dict(name="Circadian (GSE54651, mouse)", swap=True,
              rmats_se=f"{db}/GSE54651/rmats/SE.MATS.JC.txt",
              targets=H.load_circadian_targets(circ)),
         dict(name="PC3E/GS689 (SRA, human)", swap=False,
              rmats_se=f"{db}/SRS354082/rmats/SE.MATS.JC.txt",
-             targets=H.load_targets(f"{db}/meta/rmats_pc3e_gs689_positive_events.tsv", None)),
+             targets=H.measured_targets(f"{db}/meta/rmats_pc3e_gs689_positive_events.tsv", None)),
     ]
 
 

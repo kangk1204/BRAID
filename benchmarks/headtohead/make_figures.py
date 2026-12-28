@@ -70,24 +70,9 @@ def betas_truth(truth_tsv):
     return out
 
 
-def majiq_center_std(target, incl, kind, maj_rows, g1, g2):
-    """(center oriented g1-g2, posterior dpsi_std) for the highest-coverage incl junction."""
-    chrom = target.chrom
-    best, best_cov = None, -1.0
-    for m in maj_rows:
-        if H._norm_chrom(m["seqid"]) != chrom:
-            continue
-        if kind == "exon":
-            hit = (abs(int(m["other_exon_start"]) - target.exon_start) <= C.COORD_TOL
-                   and abs(int(m["other_exon_end"]) - target.exon_end) <= C.COORD_TOL)
-        else:
-            jlo, jhi = sorted((int(m["start"]), int(m["end"])))
-            hit = abs(jlo - incl[0]) <= C.JUNC_TOL and abs(jhi - incl[1]) <= C.JUNC_TOL
-        if hit:
-            cov = float(m[f"{g1}_raw_coverage"]) + float(m[f"{g2}_raw_coverage"])
-            if cov > best_cov:
-                best_cov, best = cov, m
-    if best is None or best_cov <= 0:
+def majiq_center_std(target, incl, kind, maj_rows, g1, g2, *, event=None):
+    best = H.select_majiq(target, incl, kind, maj_rows, g1, g2, event=event)
+    if best is None:
         return None
     center = float(best[f"{g1}_raw_psi_mean"]) - float(best[f"{g2}_raw_psi_mean"])
     return center, float(best["dpsi_std"])
@@ -98,26 +83,29 @@ def build(cfg):
     incls = cfg.get("incls") or [None] * len(targets)
     events = H.parse_se_table(cfg["rmats_se"])
     maj_rows = C.load_majiq(cfg["majiq_tsv"])
-    biv = load_betas_alllevels(cfg["betas_iv"])
-    btru = betas_truth(cfg["betas_truth"])
+    records = H.bound_betas(cfg["betas_iv"], H.expected_digests(events, targets, cfg["swap"]), cfg["betas_truth"])
+    biv = {i: {lvl: (float(r[f"low_{lvl:.2f}"]), float(r[f"high_{lvl:.2f}"])) for lvl in LEVELS}
+           for i,r in enumerate(records)}
+    btru = {i: float(r["truth"]) for i,r in enumerate(records)}
     g1, g2 = cfg["majiq_groups"]
     rng = np.random.default_rng(7)
     rows = []
     ev_idx = -1
-    for t, incl in zip(targets, incls):
+    for t, incl in zip(targets, incls, strict=True):
         ev = H.match_event(t, events)
-        ms = majiq_center_std(t, incl, cfg["kind"], maj_rows, g1, g2)
+        ms = majiq_center_std(t, incl, cfg["kind"], maj_rows, g1, g2, event=ev)
         if ev is None:
             continue
         ec = H.event_counts(ev, normalize=True, swap_groups=cfg["swap"])
         if (ec.a_c + ec.b_c) < 1 or (ec.a_t + ec.b_t) < 1:
             continue
         ev_idx += 1
-        if ms is None or ev_idx not in biv:
-            continue
-        if abs(btru.get(ev_idx, 1e9) - t.dpsi_rtpcr) > 1e-3:
-            continue
+        if not abs(btru[ev_idx] - t.dpsi_rtpcr) <= 5.01e-6:
+            raise ValueError("betAS outcome mismatch")
+        # Draw on the full matched stream, just as the benchmark does.
         m, std, _, _ = H.beta_interval(ec, ALPHA, 0.5, rng)
+        if ms is None:
+            continue
         rows.append(dict(dataset=cfg["short"], gene=t.gene, truth=t.dpsi_rtpcr,
                          point=m, support=ec.total_support,
                          maj_center=ms[0], maj_std=ms[1],
@@ -303,7 +291,7 @@ def main():
     circ_tsv = f"{DB}/meta/gse54651_circadian_positive_events.tsv"
     tra2 = build(dict(short="TRA2", kind="exon", swap=True,
                       rmats_se=f"{DB}/GSE59335/rmats/SE.MATS.JC.txt",
-                      targets=H.load_targets(f"{DB}/GSE59335/targets/validated_events.tsv",
+                      targets=H.measured_targets(f"{DB}/GSE59335/targets/validated_events.tsv",
                                              f"{DB}/GSE59335/targets/failed_events.tsv"),
                       majiq_tsv=f"{DB}/GSE59335/majiq/deltapsi.tsv",
                       betas_iv=f"{BH}/tra2_betas_intervals.tsv",
@@ -317,7 +305,7 @@ def main():
     pc3e_truth = f"{DB}/meta/rmats_pc3e_gs689_positive_events.tsv"
     pc3e = build(dict(short="PC3E", kind="exon", swap=False,
                       rmats_se=f"{DB}/SRS354082/rmats/SE.MATS.JC.txt",
-                      targets=H.load_targets(pc3e_truth, None),
+                      targets=H.measured_targets(pc3e_truth, None),
                       majiq_tsv=f"{DB}/SRS354082/majiq/deltapsi.tsv",
                       betas_iv=f"{BH}/srs_betas_intervals.tsv",
                       betas_truth=f"{BH}/srs_betas_truth.tsv", majiq_groups=("PC3E", "GS689")))

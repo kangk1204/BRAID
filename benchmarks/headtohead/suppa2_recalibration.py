@@ -48,8 +48,7 @@ def recalibrate(dpsi: np.ndarray, rtpcr: np.ndarray) -> dict:
     dpsi, rtpcr = dpsi[ok], rtpcr[ok]
     n = dpsi.size
     corr = float(np.corrcoef(dpsi, rtpcr)[0, 1]) if n > 2 else float("nan")
-    if corr < 0:                              # orient to truth (per-method global convention)
-        dpsi = -dpsi
+    # Evaluation outcomes cannot determine the contrast orientation.
     lo, hi = conformal_crossfit(dpsi, rtpcr, np.ones(n), np.full(n, 1000.0), ALPHA)
     cov = float(np.mean((rtpcr >= lo) & (rtpcr <= hi)))
     _, wl, wh = wilson(int(round(cov * n)), n)

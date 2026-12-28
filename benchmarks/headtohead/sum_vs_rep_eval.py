@@ -51,7 +51,7 @@ def _datasets() -> list[dict]:
     return [
         dict(name="TRA2 (GSE59335)", swap=True,
              rmats_se=os.path.join(DB, "GSE59335", "rmats", "SE.MATS.JC.txt"),
-             targets=H.load_targets(
+             targets=H.measured_targets(
                  os.path.join(DB, "GSE59335", "targets", "validated_events.tsv"),
                  os.path.join(DB, "GSE59335", "targets", "failed_events.tsv"))),
         dict(name="Circadian (GSE54651)", swap=True,
@@ -59,7 +59,7 @@ def _datasets() -> list[dict]:
              targets=H.load_circadian_targets(circ_tsv)),
         dict(name="SRS354082 (PC3E/GS689)", swap=False,
              rmats_se=os.path.join(DB, "SRS354082", "rmats", "SE.MATS.JC.txt"),
-             targets=H.load_targets(
+             targets=H.measured_targets(
                  os.path.join(DB, "meta", "rmats_pc3e_gs689_positive_events.tsv"), None)),
     ]
 

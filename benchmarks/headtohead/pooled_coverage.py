@@ -46,7 +46,7 @@ def tra2_circ_events():
     """Per-event (truth, point, std, support, betAS lo/hi, rMATS lo/hi) for TRA2+circ."""
     specs = [
         ("data/public_benchmarks/GSE59335/rmats/SE.MATS.JC.txt",
-         H.load_targets("data/public_benchmarks/GSE59335/targets/validated_events.tsv",
+         H.measured_targets("data/public_benchmarks/GSE59335/targets/validated_events.tsv",
                         "data/public_benchmarks/GSE59335/targets/failed_events.tsv"),
          "tra2_betas_intervals.tsv"),
         ("data/public_benchmarks/GSE54651/rmats/SE.MATS.JC.txt",
@@ -69,7 +69,7 @@ def tra2_circ_events():
             rm, _se, rl, rh = H.rmats_interval(ec, 0.05)
             rows.append((t.dpsi_rtpcr, m, s, ec.total_support, rl, rh))
         n = len(rows)
-        bi = H._load_betas_intervals(os.path.join(_HERE, betas), n)
+        bi = H._load_betas_intervals(os.path.join(_HERE, betas), n, digests=H.expected_digests(events, targets, True))
         blo_a, bhi_a, _ = bi["0.95"]
         for i, (tr, m, s, su, rl, rh) in enumerate(rows):
             trs.append(tr)

@@ -30,7 +30,7 @@ import head_to_head_coverage as H  # noqa: E402
 
 def build():
     ev = H.parse_se_table("data/public_benchmarks/GSE59335/rmats/SE.MATS.JC.txt")
-    tg = H.load_targets("data/public_benchmarks/GSE59335/targets/validated_events.tsv",
+    tg = H.measured_targets("data/public_benchmarks/GSE59335/targets/validated_events.tsv",
                         "data/public_benchmarks/GSE59335/targets/failed_events.tsv")
     rng = np.random.default_rng(7)
     resid, sig, sup = [], [], []

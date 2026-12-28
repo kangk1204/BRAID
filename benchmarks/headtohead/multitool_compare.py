@@ -27,11 +27,10 @@ import argparse
 import csv
 import os
 import sys
-import warnings
 
 import numpy as np
 
-warnings.filterwarnings("ignore")
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
@@ -54,6 +53,21 @@ def load_s5(xlsx: str) -> dict[str, list[dict]]:
     import pandas as pd
     df = pd.read_excel(xlsx, sheet_name="Table S5", header=2)
     df.columns = ["Source", "EventID", "deltaPSI", "pVal", "RT_PCR", "Gene"][: df.shape[1]]
+    # S5 contains duplicated measurements across methods. Only reconcile a
+    # closed permutation supported by the full structural ID in the rMATS rows.
+    reference = df[df.Source == "rMATS"].set_index(["Gene", "EventID"])
+    if not reference.index.is_unique:
+        raise ValueError("Duplicate S5 reference")
+    if not reference.empty:
+        for gene, group in df[df.Source == "SUPPA"].groupby("Gene"):
+            keys = [(gene, sid) for sid in group.EventID]
+            if len(set(keys)) != len(keys):
+                raise ValueError("Duplicate S5 event ID")
+            if all(k in reference.index for k in keys):
+                y = [float(reference.at[k, "RT_PCR"]) for k in keys]
+                if sorted(y) != sorted(map(float, group.RT_PCR)):
+                    raise ValueError(f"Conflicting S5 outcomes for {gene}")
+                df.loc[group.index, "RT_PCR"] = y
     out: dict[str, list[dict]] = {}
     for _, r in df.iterrows():
         src = str(r["Source"]).strip()
@@ -111,7 +125,7 @@ def braid_betas_records(rmats_se, validated, failed, betas_tsv, *, swap_groups=T
     conservative because its width absorbs RT-PCR platform discordance.
     """
     events = H.parse_se_table(rmats_se)
-    targets = H.load_targets(validated, failed)
+    targets = H.measured_targets(validated, failed)
     cal = load_differential_conformal_calibrator()
     rng = np.random.default_rng(7)
     braid = []

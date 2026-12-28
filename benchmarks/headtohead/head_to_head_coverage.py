@@ -56,6 +56,7 @@ _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
+from braid.target._alignment import aligned, check_clip, numeric  # noqa: E402
 from braid.target.conformal import (  # noqa: E402
     assign_support_bins,
     conformal_quantile,
@@ -93,7 +94,7 @@ class SEEvent:
     @property
     def skip_junction(self) -> tuple[int, int]:
         """Genomic (sorted) endpoints of the exon-skipping junction."""
-        lo, hi = sorted((self.upstream_ee, self.downstream_es))
+        lo, hi = sorted((self.upstream_ee, self.downstream_es + 1))
         return lo, hi
 
 
@@ -221,6 +222,8 @@ class Target:
     sup_down: int = 0
     sup_strand: str = ""
     has_structure: bool = False
+    strand: str = ""
+    inclusion: tuple[int,int] | None = None
 
 
 def _norm_chrom(c: str) -> str:
@@ -246,32 +249,81 @@ def _parse_suppa_se(sid: str) -> tuple[int, int, int, int, str] | None:
 
 def _target_from_row(row: dict, *, is_positive: bool) -> Target:
     """Build a Target, attaching the full SUPPA SE structure when the column exists."""
-    sup = _parse_suppa_se(row.get("suppa_event_id", ""))
+    sid = row.get("suppa_event_id", "")
+    sup = _parse_suppa_se(sid)
+    if sid and (not sup or _norm_chrom(sid.split("SE:",1)[1].split(":")[0]) != _norm_chrom(row["chrom"])
+                or (row.get("strand") and row["strand"] != sup[-1])):
+        raise ValueError("SUPPA ID, chromosome or strand mismatch")
+    if is_positive and row.get("delta_psi_rtpcr") in (None, ""):
+        raise ValueError("Missing RT-PCR measurement")
     kw = dict(
         gene=row["gene"].strip(),
         chrom=_norm_chrom(row["chrom"]),
         exon_start=int(row["exon_start"]),
         exon_end=int(row["exon_end"]),
-        dpsi_rtpcr=float(row.get("delta_psi_rtpcr", 0.0) or 0.0),
+        dpsi_rtpcr=float(row["delta_psi_rtpcr"]) if is_positive else math.nan,
         is_positive=is_positive,
+        strand=row.get("strand",""),
     )
     if sup is not None:
         a, b, c, d, strand = sup
         kw.update(sup_up=a, sup_cs=b, sup_ce=c, sup_down=d,
                   sup_strand=strand, has_structure=True)
+    if is_positive and not (math.isfinite(kw["dpsi_rtpcr"]) and abs(kw["dpsi_rtpcr"]) <= 1):
+        raise ValueError("A numerical endpoint requires a measured ΔPSI in [-1, 1]")
+    if sup and (b, c) != (kw["exon_start"], kw["exon_end"]):
+        raise ValueError("Cassette coordinates disagree with SUPPA identifier")
     return Target(**kw)
 
 
+def reconcile_structures(rows):
+    """Recover closed permutations (S4 KTN1) only on unique genomic keys."""
+    rows = [dict(row) for row in rows]
+    moved = {}
+    changes = {}
+    for i, row in enumerate(rows):
+        sup = _parse_suppa_se(row.get("suppa_event_id", ""))
+        if not sup or (sup[1], sup[2]) == (int(row["exon_start"]), int(row["exon_end"])):
+            continue
+        group = (row["gene"], _norm_chrom(row["chrom"]), row.get("strand", ""))
+        key = (*group, int(row["exon_start"]), int(row["exon_end"]))
+        if key in moved:
+            raise ValueError("Ambiguous cassette coordinates")
+        moved[key] = row
+        changes[i] = (*group, sup[1], sup[2])
+    if set(moved) != set(changes.values()):
+        raise ValueError("Incomplete SUPPA coordinate permutation")
+    for i, key in changes.items():
+        rows[i] = dict(moved[key], suppa_event_id=rows[i]["suppa_event_id"])
+    return rows
+
+
+def _records(path):
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f, delimiter="\t", strict=True)
+        names = reader.fieldnames
+        if not names or len(names) != len(set(names)):
+            raise ValueError(f"Missing or duplicate header in {path}")
+        rows = list(reader)
+        if not rows or any(None in r or None in r.values() for r in rows):
+            raise ValueError(f"Empty or malformed truth table {path}")
+        return rows
+
+
 def load_targets(validated_tsv: str, failed_tsv: str | None) -> list[Target]:
-    targets: list[Target] = []
-    with open(validated_tsv) as f:
-        for row in csv.DictReader(f, delimiter="\t"):
-            targets.append(_target_from_row(row, is_positive=True))
-    if failed_tsv and os.path.exists(failed_tsv):
-        with open(failed_tsv) as f:
-            for row in csv.DictReader(f, delimiter="\t"):
-                targets.append(_target_from_row(row, is_positive=False))
+    targets = [_target_from_row(r, is_positive=True)
+               for r in reconcile_structures(_records(validated_tsv))]
+    if failed_tsv is not None:
+        targets.extend(_target_from_row(r, is_positive=False) for r in _records(failed_tsv))
+    keys = [(t.chrom, t.strand, t.exon_start, t.exon_end, t.sup_up, t.sup_down) for t in targets]
+    if len(set(keys)) != len(keys):
+        raise ValueError("Duplicate RT-PCR event")
     return targets
+
+
+def measured_targets(validated_tsv, failed_tsv):
+    """Only measured rows can be used in quantitative analyses."""
+    return [t for t in load_targets(validated_tsv, failed_tsv) if t.is_positive]
 
 
 def load_circadian_targets(tsv: str) -> list[Target]:
@@ -282,18 +334,21 @@ def load_circadian_targets(tsv: str) -> list[Target]:
     exon end and downstream exon start of the SE event, used for matching.
     """
     targets: list[Target] = []
-    with open(tsv) as f:
-        for row in csv.DictReader(f, delimiter="\t"):
-            excl = row["exclusion_junction"].replace(":", "-").split("-")
-            lo, hi = sorted(int(x) for x in excl[-2:])
-            targets.append(Target(
-                gene=row["gene"].strip(),
-                chrom=_norm_chrom(row["chrom"]),
-                exon_start=0, exon_end=0,
-                dpsi_rtpcr=float(row["delta_psi_rtpcr"]),
-                is_positive=True,
-                skip_junction=(lo, hi),
-            ))
+    for row in _records(tsv):
+        def junction(name):
+            a, b = sorted(int(x) for x in row[name].replace(":", "-").split("-")[-2:])
+            if not 0 < a < b:
+                raise ValueError("Invalid junction coordinates")
+            return a, b
+        y = float(row["delta_psi_rtpcr"])
+        if not -1 <= y <= 1 or row["strand"] not in {"+", "-"}:
+            raise ValueError("Invalid circadian target")
+        targets.append(Target(
+            gene=row["gene"].strip(), chrom=_norm_chrom(row["chrom"]),
+            exon_start=0, exon_end=0, dpsi_rtpcr=y, is_positive=True,
+            skip_junction=junction("exclusion_junction"), strand=row["strand"],
+            inclusion=junction("inclusion_junction"),
+        ))
     return targets
 
 
@@ -310,9 +365,10 @@ def match_event(t: Target, events: list[SEEvent], tol: int = 6,
     """
     best = None
     best_key = None
+    tied = False
     use_junction = t.skip_junction is not None
     for ev in events:
-        if _norm_chrom(ev.chrom) != t.chrom:
+        if _norm_chrom(ev.chrom) != t.chrom or (t.strand and ev.strand!=t.strand):
             continue
         if use_junction:
             elo, ehi = ev.skip_junction
@@ -320,6 +376,12 @@ def match_event(t: Target, events: list[SEEvent], tol: int = 6,
             ds, de = abs(elo - tlo), abs(ehi - thi)
             if ds > junction_tol or de > junction_tol:
                 continue
+            if t.inclusion:
+                j = min(max(abs(t.inclusion[0]-a),abs(t.inclusion[1]-b))
+                        for a,b in [(ev.upstream_ee,ev.exon_start+1),(ev.exon_end,ev.downstream_es+1)])
+                if j > junction_tol:
+                    continue
+                ds += j
         elif t.has_structure:
             if ev.strand != t.sup_strand:
                 continue
@@ -352,7 +414,11 @@ def match_event(t: Target, events: list[SEEvent], tol: int = 6,
         support = sum(ev.ijc1) + sum(ev.sjc1) + sum(ev.ijc2) + sum(ev.sjc2)
         key = (ds + de, ev.gene.lower() != t.gene.lower(), -support)
         if best_key is None or key < best_key:
-            best_key, best = key, ev
+            best_key, best, tied = key, ev, False
+        elif key == best_key and ev != best:
+            tied = True
+    if tied:
+        raise ValueError(f"Ambiguous rMATS match for {t.gene}")
     return best
 
 
@@ -496,6 +562,8 @@ def _z_for(alpha: float) -> float:
 
 def interval_score(y: float, low: float, high: float, alpha: float) -> float:
     """Gneiting-Raftery interval score (lower is better)."""
+    if not (np.isfinite([y, low, high]).all() and low <= high and 0 < alpha < 1):
+        raise ValueError("Invalid endpoint, bounds or alpha")
     width = high - low
     penalty = 0.0
     if y < low:
@@ -507,8 +575,9 @@ def interval_score(y: float, low: float, high: float, alpha: float) -> float:
 
 def auc(scores: np.ndarray, labels: np.ndarray) -> float:
     """ROC AUC via the Mann-Whitney U statistic (labels: 1=positive, 0=negative)."""
-    scores = np.asarray(scores, dtype=float)
-    labels = np.asarray(labels)
+    scores, labels = numeric(scores, labels)
+    if not np.isin(labels, [0, 1]).all():
+        raise ValueError("Expected binary 0/1 labels")
     pos_n = int(np.sum(labels == 1))
     neg_n = int(np.sum(labels == 0))
     if pos_n == 0 or neg_n == 0:
@@ -549,6 +618,9 @@ def conformal_crossfit(points: np.ndarray, truths: np.ndarray, scales: np.ndarra
     quantile is stratified by support bin (Mondrian) with a pooled global
     fallback for sparse bins. Clipped to the ΔPSI range [-1, 1].
     """
+    points, truths, scales, supports = numeric(points, truths, scales, supports)
+    if (scales < 0).any() or (supports < 0).any() or k < 2:
+        raise ValueError("Invalid uncertainty, support or fold count")
     n = points.size
     rng = np.random.default_rng(seed)
     idx = rng.permutation(n)
@@ -572,10 +644,28 @@ def conformal_crossfit(points: np.ndarray, truths: np.ndarray, scales: np.ndarra
             qb = qbin.get(bins[i], gq)
             if not np.isfinite(qb):
                 qb = gq
-            half = qb * scales[i]
+            half = qb * max(scales[i], 1e-9)
             low[i] = np.clip(points[i] - half, -1.0, 1.0)
             high[i] = np.clip(points[i] + half, -1.0, 1.0)
     return low, high
+
+
+def mixed_crossfit(points, truths, scales, supports, alpha, *, seed=0):
+    """Fit and evaluate on measured rows. Label-only rows get an external prediction."""
+    measured = np.isfinite(truths)
+    if not measured.any() or np.isinf(truths).any():
+        raise ValueError("No numerical outcomes or invalid endpoint")
+    lo, hi = np.empty(len(points)), np.empty(len(points))
+    lo[measured], hi[measured] = conformal_crossfit(
+        points[measured], truths[measured], scales[measured], supports[measured], alpha, seed=seed)
+    if not measured.all():
+        from braid.target.conformal import mondrian_conformal_intervals
+        bins = assign_support_bins(supports)
+        pred = mondrian_conformal_intervals(
+            points[measured], truths[measured], scales[measured], bins[measured],
+            points[~measured], scales[~measured], bins[~measured], alpha=alpha, clip=(-1., 1.))
+        lo[~measured], hi[~measured] = pred.low, pred.high
+    return lo, hi
 
 
 def conformal_crossfit_grouped(points: np.ndarray, truths: np.ndarray, scales: np.ndarray,
@@ -593,6 +683,11 @@ def conformal_crossfit_grouped(points: np.ndarray, truths: np.ndarray, scales: n
     calibration points than the global constant band. ``clip`` bounds the interval
     ([-1, 1] for ΔPSI, [0, 1] for PSI).
     """
+    check_clip(clip)
+    aligned(points, truths, scales, group_labels)
+    points, truths, scales = numeric(points, truths, scales)
+    if len(group_labels) != len(points) or (scales < 0).any() or k < 2 or min_bin < 1:
+        raise ValueError("Invalid groups, uncertainty or fold settings")
     n = points.size
     rng = np.random.default_rng(seed)
     folds = np.array_split(rng.permutation(n), k)
@@ -616,7 +711,7 @@ def conformal_crossfit_grouped(points: np.ndarray, truths: np.ndarray, scales: n
             qb = qg.get(gl[i], gq)
             if not np.isfinite(qb):
                 qb = gq
-            half = qb * scales[i]
+            half = qb * max(scales[i], 1e-9)
             low[i] = float(np.clip(points[i] - half, clip[0], clip[1]))
             high[i] = float(np.clip(points[i] + half, clip[0], clip[1]))
     return low, high
@@ -647,7 +742,153 @@ def _stable_method_seed_offset(method_name: str, modulo: int = 1000) -> int:
     return int.from_bytes(digest, "big") % modulo
 
 
-def _load_betas_intervals(path: str, n: int) -> dict[str, tuple]:
+def load_majiq_rows(tsv):
+    """Keep source order across subsequent filtering and sorting."""
+    with open(tsv, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader((s for s in f if not s.startswith("#")), delimiter="\t", strict=True)
+        if (not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames)
+                or "_source_row" in reader.fieldnames):
+            raise ValueError("Empty or ambiguous MAJIQ header")
+        rows = []
+        for i, row in enumerate(reader):
+            if None in row or None in row.values():
+                raise ValueError("Malformed MAJIQ row")
+            row["_source_row"] = i
+            rows.append(row)
+        if not rows:
+            raise ValueError("Empty MAJIQ export")
+        return rows
+
+
+def select_majiq(target, incl, kind, rows, g1, g2, *, event=None):
+    """Require a supported inclusion junction on the same strand. Coordinates are 1-based."""
+    strand = target.strand or target.sup_strand
+    junctions = []
+    start, end = target.exon_start, target.exon_end
+    if event is not None:
+        if strand and event.strand != strand:
+            raise ValueError("Conflicting strand in matched event")
+        strand = event.strand
+        if _norm_chrom(event.chrom) != target.chrom:
+            raise ValueError("Conflicting chromosome in matched event")
+        junctions = [(event.upstream_ee, event.exon_start + 1),
+                     (event.exon_end, event.downstream_es + 1)]
+    elif target.has_structure:
+        junctions = [(target.sup_up, target.sup_cs), (target.sup_ce, target.sup_down)]
+    if kind == "junction":
+        if incl is not None and target.inclusion and tuple(incl) != target.inclusion:
+            raise ValueError("Inclusion junction detached from target")
+        incl = target.inclusion or incl
+        if incl is None:
+            raise ValueError("Missing inclusion junction")
+    elif kind != "exon":
+        raise ValueError("Unknown MAJIQ match type")
+    chosen = rank = None
+    ambiguous = False
+    for m in rows:
+        if (_norm_chrom(m["seqid"]) != target.chrom or (strand and m["strand"] != strand)
+                or str(m["is_intron"]).lower() not in {"false", "0"}):
+            continue
+        a,b = sorted((int(m["start"]), int(m["end"])))
+        if kind == "exon":
+            delta = max(abs(int(m["other_exon_start"]) - start),
+                        abs(int(m["other_exon_end"]) - end))
+        else:
+            delta = max(abs(a-incl[0]), abs(b-incl[1]))
+        if delta > (12 if kind == "junction" else 3):
+            continue
+        distance = min((max(abs(a-x),abs(b-y)) for x,y in junctions), default=delta)
+        if distance > 3:
+            continue
+        counts = [float(m[f"{g}_raw_coverage"]) for g in (g1,g2)]
+        if not all(0 <= x < math.inf for x in counts):
+            raise ValueError("Invalid MAJIQ support")
+        if sum(counts) == 0:
+            continue
+        if not (0 <= float(m["dpsi_std"]) < math.inf
+                and all(0 <= float(m[f"{g}_raw_psi_mean"]) <= 1 for g in (g1,g2))):
+            raise ValueError("Invalid MAJIQ estimate or uncertainty")
+        # Within the endpoint tolerance the protocol ranks by combined coverage.
+        score = -sum(counts)
+        if rank is None or score < rank:
+            chosen, rank, ambiguous = m, score, False
+        elif score == rank and chosen != m:
+            # Source and target LSVs can describe the same junction (Madd).
+            # A conflicting record for the SAME LSV is not a legitimate tie.
+            keys = ("start", "end", "event_type", "ref_exon_start", "ref_exon_end")
+            if ("_source_row" not in chosen or "_source_row" not in m
+                    or chosen["_source_row"] == m["_source_row"]
+                    or all(chosen.get(k) == m.get(k) for k in keys)):
+                ambiguous = True
+            elif m["_source_row"] < chosen["_source_row"]:
+                chosen = m
+    if ambiguous:
+        raise ValueError(f"Ambiguous MAJIQ junction for {target.gene}")
+    return chosen
+
+
+def source_digest(ev, swap_groups):
+    """Bind predictions to coordinates, direction, effective lengths and replicate order."""
+    data = [ev.chrom, ev.strand, ev.upstream_ee, ev.exon_start, ev.exon_end,
+            ev.downstream_es, ev.inc_form_len, ev.skip_form_len,
+            ev.ijc1, ev.sjc1, ev.ijc2, ev.sjc2, bool(swap_groups)]
+    return hashlib.sha256(json.dumps(data, allow_nan=False).encode()).hexdigest()
+
+
+def expected_digests(events, targets, swap_groups):
+    result = []
+    for target in targets:
+        ev = match_event(target, events)
+        if ev is not None:
+            ec = event_counts(ev, swap_groups=swap_groups)
+            if min(ec.a_c+ec.b_c, ec.a_t+ec.b_t) >= 1:
+                result.append(source_digest(ev, swap_groups))
+    return result
+
+
+def bound_betas(path, digests, truth_path=None):
+    """Accept permutations. Extra rows may only be unmeasured controls."""
+    def table(p):
+        rows = {}
+        for row in _records(p):
+            key = row["key"]
+            if (not key.startswith("ev") or not key[2:].isdecimal()
+                    or key != f"ev{int(key[2:])}" or key in rows):
+                raise ValueError("Duplicate or noncanonical betAS key")
+            if not row.get("source_sha256"):
+                raise ValueError("Unbound betAS file. Regenerate counts, truth and R intervals")
+            rows[key] = row
+        if set(rows) != {f"ev{i}" for i in range(len(rows))}:
+            raise ValueError("Incomplete betAS key set")
+        return rows
+
+    intervals = table(path)
+    if truth_path is not None:
+        labels = table(truth_path)
+        if intervals.keys() != labels.keys():
+            raise ValueError("Different sets of betAS and truth keys")
+        for k, r in intervals.items():
+            if r["source_sha256"] != labels[k]["source_sha256"]:
+                raise ValueError("Different count tables in intervals and labels")
+            r["truth"] = labels[k]["truth"]
+    index = {row["source_sha256"]: row for row in intervals.values()}
+    if len(index) != len(intervals):
+        raise ValueError("Duplicate betAS event digest")
+    order = ([intervals[f"ev{i}"]["source_sha256"] for i in range(len(intervals))]
+             if digests is None else list(digests))
+    if (not order or len(set(order)) != len(order) or not set(order) <= index.keys()
+            or any(index[k].get("is_positive") != "0" for k in index.keys()-set(order))):
+        raise ValueError("betAS contrast, event set or counts differ")
+    result = [index[k] for k in order]
+    for r in result:
+        if not (-1 <= float(r["low_0.95"]) <= float(r["high_0.95"]) <= 1
+                and -1 <= float(r["dpsi_mean"]) <= 1
+                and 0 <= float(r["dpsi_std"]) < math.inf):
+            raise ValueError("Invalid betAS estimates")
+    return result
+
+
+def _load_betas_intervals(path: str, n: int, *, digests=None) -> dict[str, tuple]:
     """Load real-betAS intervals (from run_betas.R) keyed by row order ev0..ev{n-1}.
 
     Returns {level: (lows[n], highs[n], means[n])}. The TSV must contain exactly
@@ -667,11 +908,15 @@ def _load_betas_intervals(path: str, n: int) -> dict[str, tuple]:
                 raise ValueError(
                     f"Invalid betAS interval key {key!r} in {path}; expected evN."
                 ) from exc
+            if key != f"ev{idx}":
+                raise ValueError("Noncanonical betAS key")
             if idx in rows:
                 raise ValueError(
                     f"Duplicate betAS interval row {key!r} in {path}; row-order alignment failed."
                 )
             rows[idx] = row
+    if digests is not None:
+        rows = dict(enumerate(bound_betas(path, digests)))
     expected = set(range(n))
     found = set(rows)
     missing = sorted(expected - found)
@@ -700,6 +945,9 @@ def _load_betas_intervals(path: str, n: int) -> dict[str, tuple]:
             lo[i] = float(r[f"low_{lvl:.2f}"])
             hi[i] = float(r[f"high_{lvl:.2f}"])
             mean[i] = float(r["dpsi_mean"])
+        if not (np.isfinite([lo, hi, mean]).all() and (lo <= hi).all()
+                and (lo >= -1).all() and (hi <= 1).all() and (np.abs(mean) <= 1).all()):
+            raise ValueError(f"Invalid betAS interval or center at {lvl}")
         out[f"{lvl:.2f}"] = (lo, hi, mean)
     return out
 
@@ -729,8 +977,8 @@ def run_dataset(rmats_se_path: str, validated_tsv: str | None, failed_tsv: str |
         raw_mean, _, _, _ = beta_interval(ec_raw, 0.05, 0.5, rng)
         rows.append({
             "gene": t.gene, "chrom": t.chrom,
-            "truth": t.dpsi_rtpcr, "is_positive": t.is_positive,
-            "ec": ec, "ec_raw": ec_raw,
+            "truth": t.dpsi_rtpcr if t.is_positive else math.nan, "is_positive": t.is_positive,
+            "ec": ec, "ec_raw": ec_raw, "digest": source_digest(ev, swap_groups),
             "support": ec.total_support,
             "bj_mean": bj_mean, "bj_std": bj_std, "raw_mean": raw_mean,
         })
@@ -738,12 +986,15 @@ def run_dataset(rmats_se_path: str, validated_tsv: str | None, failed_tsv: str |
     n = len(rows)
     truths = np.array([r["truth"] for r in rows])
     labels = np.array([1 if r["is_positive"] else 0 for r in rows])
+    measured = np.flatnonzero(labels)
+    if not measured.size or not np.isfinite(truths[measured]).all():
+        raise ValueError("No matched numerical endpoint or missing positive truth")
     supports = np.array([r["support"] for r in rows])
     points = np.array([r["bj_mean"] for r in rows])
     scales = np.maximum(np.array([r["bj_std"] for r in rows]), 1e-6)
 
     # Optionally load REAL betAS intervals (per-event evN keyed by row order).
-    betas_real = _load_betas_intervals(betas_tsv, n) if betas_tsv else None
+    betas_real = _load_betas_intervals(betas_tsv, n, digests=[r["digest"] for r in rows]) if betas_tsv else None
     betas_label = "betAS(real)" if betas_real else "betAS"
 
     # Parametric methods: build intervals at every nominal level.
@@ -773,27 +1024,16 @@ def run_dataset(rmats_se_path: str, validated_tsv: str | None, failed_tsv: str |
                     else:
                         m, _s, lo, hi = beta_interval(r["ec"], a, jeff, mrng)
                     lows[i], highs[i], means[i] = lo, hi, m
-            cov = float(np.mean((truths >= lows) & (truths <= highs)))
-            width = float(np.mean(highs - lows))
+            cov = float(np.mean((truths[measured] >= lows[measured]) & (truths[measured] <= highs[measured])))
+            width = float(np.mean(highs[measured] - lows[measured]))
             iscore = float(np.mean([
-                interval_score(truths[i], lows[i], highs[i], a) for i in range(n)]))
+                interval_score(truths[i], lows[i], highs[i], a) for i in measured]))
             per_level[f"{lvl:.2f}"] = {"coverage": cov, "width": width,
                                        "interval_score": iscore}
-        # detection at 95%: interval excludes zero
-        a = 0.05
-        if is_betas and betas_real is not None:
-            lows95, highs95, means95 = betas_real["0.95"]
-            excl = (lows95 > 0) | (highs95 < 0)
-        else:
-            excl = np.empty(n, dtype=bool)
-            means95 = np.empty(n)
-            for i, r in enumerate(rows):
-                if kind == "rmats":
-                    m, _s, lo, hi = rmats_interval(r["ec"], a)
-                else:
-                    m, _s, lo, hi = beta_interval(r["ec"], a, jeff, mrng)
-                excl[i] = (lo > 0) or (hi < 0)
-                means95[i] = m
+            if abs(lvl - 0.95) < 1e-9:
+                # Keep detection and coverage on the same Monte Carlo draw.
+                means95 = means.copy()
+                excl = (lows > 0) | (highs < 0)
         results[mname] = _finalize(mname, per_level, means95, excl, truths, labels, scales)
 
     # Conformal variants (cross-fit, honest held-out). All share the BRAID-Jeffreys
@@ -809,11 +1049,11 @@ def run_dataset(rmats_se_path: str, validated_tsv: str | None, failed_tsv: str |
         excl_c = np.empty(n, dtype=bool)
         for lvl in NOMINAL_LEVELS:
             a = 1.0 - lvl
-            lows, highs = conformal_crossfit(points, truths, cscale, supports, a, seed=seed)
-            cov = float(np.mean((truths >= lows) & (truths <= highs)))
-            width = float(np.mean(highs - lows))
+            lows, highs = mixed_crossfit(points, truths, cscale, supports, a, seed=seed)
+            cov = float(np.mean((truths[measured] >= lows[measured]) & (truths[measured] <= highs[measured])))
+            width = float(np.mean(highs[measured] - lows[measured]))
             iscore = float(np.mean([
-                interval_score(truths[i], lows[i], highs[i], a) for i in range(n)]))
+                interval_score(truths[i], lows[i], highs[i], a) for i in measured]))
             per_level_c[f"{lvl:.2f}"] = {"coverage": cov, "width": width,
                                          "interval_score": iscore}
             if abs(lvl - 0.95) < 1e-9:
@@ -823,13 +1063,14 @@ def run_dataset(rmats_se_path: str, validated_tsv: str | None, failed_tsv: str |
 
     # Length-normalization bias diagnostic (raw vs normalized point estimate).
     raw_means = np.array([r["raw_mean"] for r in rows])
-    norm_rmse = float(np.sqrt(np.mean((points - truths) ** 2)))
-    raw_rmse = float(np.sqrt(np.mean((raw_means - truths) ** 2)))
+    norm_rmse = float(np.sqrt(np.mean((points[measured] - truths[measured]) ** 2)))
+    raw_rmse = float(np.sqrt(np.mean((raw_means[measured] - truths[measured]) ** 2)))
 
     return {
         "dataset": name,
         "n_targets": len(targets),
         "n_matched": n,
+        "n_measured": int(measured.size),
         "n_unmatched": unmatched,
         "n_positive": int(labels.sum()),
         "n_negative": int((labels == 0).sum()),
@@ -851,7 +1092,7 @@ def _finalize(mname: str, per_level: dict, means95: np.ndarray, excl: np.ndarray
     clear = pos & (np.abs(truths) > 0.05)
     diracc = float(np.mean(np.sign(means95[clear]) == np.sign(truths[clear]))) \
         if clear.any() else float("nan")
-    rmse = float(np.sqrt(np.mean((means95 - truths) ** 2)))
+    rmse = float(np.sqrt(np.mean((means95[pos] - truths[pos]) ** 2)))
     det_score = np.abs(means95) / np.maximum(scales, 1e-6)
     det_auc = auc(det_score, labels)
     return {
@@ -880,6 +1121,7 @@ def print_report(res: dict) -> None:
     print(f"  matched {d['n_matched']}/{d['n_targets']} targets "
           f"({d['n_positive']} positive, {d['n_negative']} negative); "
           f"unmatched={d['n_unmatched']}")
+    print(f"  quantitative outcomes n={d['n_measured']}")
     diag = d["length_norm_diagnostic"]
     print(f"  length-norm diagnostic: ΔPSI RMSE vs RT-PCR — "
           f"normalized={diag['braid_jeffreys_normalized_rmse_vs_rtpcr']:.3f}  "

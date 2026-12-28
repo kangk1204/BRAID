@@ -108,17 +108,18 @@ def _grid(rows: list[dict]) -> dict:
             fp = len(called) - tp
             fn = npos - tp
             tn = nneg - fp
-            rcov = float(np.mean([r["rmats_lo"] <= r["truth"] <= r["rmats_hi"] for r in called])) \
-                if called else float("nan")
-            bcov = float(np.mean([r["braid_lo"] <= r["truth"] <= r["braid_hi"] for r in called])) \
-                if called else float("nan")
+            measured = [r for r in called if np.isfinite(r["truth"])]
+            rcov = float(np.mean([r["rmats_lo"] <= r["truth"] <= r["rmats_hi"] for r in measured])) \
+                if measured else float("nan")
+            bcov = float(np.mean([r["braid_lo"] <= r["truth"] <= r["braid_hi"] for r in measured])) \
+                if measured else float("nan")
             cells.append({
-                "fdr": fdr, "dpsi_cut": dc, "n_call": len(called),
+                "fdr": fdr, "dpsi_cut": dc, "n_call": len(called), "n_measured": len(measured),
                 "tp": tp, "fp": fp, "recall": tp / npos if npos else float("nan"),
                 "mcc": _mcc(tp, fp, fn, tn),
                 "rmats_coverage": rcov, "braid_coverage": bcov,
             })
-    braid_full = float(np.mean([r["braid_lo"] <= r["truth"] <= r["braid_hi"] for r in rows]))
+    braid_full = float(np.mean([r["braid_lo"] <= r["truth"] <= r["braid_hi"] for r in rows if np.isfinite(r["truth"])]))
     return {
         "dataset": "GSE59335 TRA2 (RT-PCR positives + negatives)",
         "n_events": len(rows), "n_positive": npos, "n_negative": nneg,

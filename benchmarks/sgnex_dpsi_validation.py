@@ -29,6 +29,8 @@ import argparse
 import json
 import os
 import subprocess
+from collections import Counter
+from contextlib import ExitStack, closing
 import sys
 
 import numpy as np
@@ -39,6 +41,23 @@ _REPO = os.path.dirname(_HERE)
 for _p in (os.path.join(_HERE, "headtohead"), _REPO):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+from braid.atomic import atomic_open  # noqa: E402
+
+
+def _publish(path, data):
+    text = json.dumps(data, indent=2, allow_nan=False)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with atomic_open(path) as out:
+        out.write(text)
+
+
+def _open_reads(stack, cond):
+    paths = _bams("ont", cond)
+    if not paths or len(set(map(os.path.realpath, paths))) != len(paths):
+        raise ValueError(f"Missing or repeated long-read BAM in {cond}")
+    return [stack.enter_context(closing(pysam.AlignmentFile(b, "rb"))) for b in paths]
+
 
 SGNEX = os.path.join(_REPO, "data/public_benchmarks/sgnex")
 GTF = os.path.join(SGNEX, "ref/ensembl.GRCh38.110.gtf")  # Ensembl naming matches SG-NEx BAMs
@@ -101,10 +120,7 @@ def count_psi(bams: list[pysam.AlignmentFile], chrom: str, region: tuple[int, in
         c = _norm_chrom(bam, chrom)
         if c is None:
             continue
-        try:
-            it = bam.fetch(c, max(0, lo), hi)
-        except ValueError:
-            continue
+        it = bam.fetch(c, max(0, lo), hi)
         for r in it:
             if r.is_secondary or r.is_supplementary or r.is_unmapped:
                 continue
@@ -147,11 +163,17 @@ def alt_junctions(r: dict) -> tuple[list[tuple[int, int]], tuple[int, int]]:
 def jeffreys_dpsi(r: dict) -> tuple[float, float]:
     """BRAID ΔPSI point (Jeffreys posterior mean, ctrl - treat) and raw support."""
     def grp(ijc: str, sjc: str, il: float, sl: float) -> tuple[float, float]:
-        i = sum(float(x) for x in ijc.split(",") if x not in ("", "NA"))
-        s = sum(float(x) for x in sjc.split(",") if x not in ("", "NA"))
-        s_eff = s * (il / sl) if sl > 0 else s
+        a, b = ijc.split(","), sjc.split(",")
+        if len(a) != len(b) or any(not x.isascii() or not x.isdecimal() for x in a+b):
+            raise ValueError("Missing, negative or misaligned replicate counts")
+        i, s = sum(map(int, a)), sum(map(int, b))
+        s_eff = s * (il / sl)
+        if not np.isfinite(s_eff) or i+s == 0:
+            raise ValueError("No usable short-read support")
         return (i + 0.5) / (i + s_eff + 1.0), i + s
     il, sl = float(r["IncFormLen"]), float(r["SkipFormLen"])
+    if not (0 < il < np.inf and 0 < sl < np.inf):
+        raise ValueError("Invalid effective length")
     p1, n1 = grp(r["IJC_SAMPLE_1"], r["SJC_SAMPLE_1"], il, sl)
     p2, n2 = grp(r["IJC_SAMPLE_2"], r["SJC_SAMPLE_2"], il, sl)
     return p1 - p2, n1 + n2
@@ -189,7 +211,14 @@ def stage_rmats(read_length: int = 150) -> None:
 
 
 def stage_lrpsi() -> dict:
-    ont = {c: [pysam.AlignmentFile(b, "rb") for b in _bams("ont", c)] for c in (COND1, COND2)}
+    with ExitStack() as stack:
+        ont = {c: _open_reads(stack, c) for c in (COND1, COND2)}
+        if set(map(os.path.realpath, _bams("ont", COND1))) & set(map(os.path.realpath, _bams("ont", COND2))):
+            raise ValueError("BAM shared between conditions")
+        return _lrpsi(ont)
+
+
+def _lrpsi(ont):
     specs = {"SE": se_junctions, "A3SS": alt_junctions, "A5SS": alt_junctions}
     out: dict[str, list[dict]] = {}
     for et, junc_fn in specs.items():
@@ -197,7 +226,8 @@ def stage_lrpsi() -> dict:
         if not os.path.exists(path):
             continue
         import csv
-        rows = list(csv.DictReader(open(path), delimiter="\t"))
+        with open(path) as fh:
+            rows = list(csv.DictReader(fh, delimiter="\t"))
         recs = []
         for r in rows:
             inc_j, exc_j = junc_fn(r)
@@ -214,10 +244,13 @@ def stage_lrpsi() -> dict:
                 psi[c] = inc / (inc + exc)
             if not ok:
                 continue
+            if min(sum(map(int, r[f"IJC_SAMPLE_{k}"].split(","))) +
+                   sum(map(int, r[f"SJC_SAMPLE_{k}"].split(","))) for k in (1, 2)) == 0:
+                continue
             dpsi_point, support = jeffreys_dpsi(r)
-            anchor = r["exonStart_0base"] if et == "SE" else r["longExonStart_0base"]
+            anchor = ":".join(f"{a}-{b}" for a,b in [*inc_j, exc_j])
             recs.append({
-                "event_id": f"{et}:{chrom}:{anchor}",
+                "event_id": f"{et}:{chrom}:{r['strand']}:{anchor}",
                 "event_type": et, "gene": r.get("geneSymbol", ""),
                 "braid_dpsi": dpsi_point, "lr_dpsi": psi[COND1] - psi[COND2],
                 "support": support, "rmats_inclevel_diff": float(r["IncLevelDifference"]),
@@ -233,8 +266,12 @@ def stage_validate(n_per_type: int = 400, seed: int = 0) -> dict:
     junction-counting logic and is written to a committed artifact so the manuscript's
     validation correlations are reproducible.
     """
+    with ExitStack() as stack:
+        return _validate(_open_reads(stack, COND1), n_per_type, seed)
+
+
+def _validate(ont, n_per_type, seed):
     import csv
-    ont = [pysam.AlignmentFile(b, "rb") for b in _bams("ont", COND1)]
     rng = np.random.default_rng(seed)
     specs = {"SE": se_junctions, "A3SS": alt_junctions, "A5SS": alt_junctions}
     out: dict[str, dict] = {}
@@ -242,8 +279,8 @@ def stage_validate(n_per_type: int = 400, seed: int = 0) -> dict:
         path = os.path.join(RMATS_OUT, f"{et}.MATS.JC.txt")
         if not os.path.exists(path):
             continue
-        rows = [r for r in csv.DictReader(open(path), delimiter="\t")
-                if r["IncLevel1"] not in ("", "NA")]
+        with open(path) as fh:
+            rows = [r for r in csv.DictReader(fh, delimiter="\t") if r["IncLevel1"] not in ("", "NA")]
         lr, sr = [], []
         for i in rng.permutation(len(rows)):
             if len(lr) >= n_per_type:
@@ -259,12 +296,27 @@ def stage_validate(n_per_type: int = 400, seed: int = 0) -> dict:
             sr.append(float(np.mean([float(x) for x in r["IncLevel1"].split(",")
                                      if x not in ("", "NA")])))
         rr = float(np.corrcoef(lr, sr)[0, 1]) if len(lr) > 2 else float("nan")
-        out[et] = {"n": len(lr), "pearson_r": rr}
+        out[et] = {"n": len(lr), "pearson_r": rr if np.isfinite(rr) else None}
         print(f"validate {et}: n={len(lr)}  long-read-PSI vs rMATS IncLevel1 r={rr:.3f}")
     res = {"condition": COND1, "n_per_type": n_per_type, "seed": seed, "by_type": out}
-    json.dump(res, open(os.path.join(_REPO, "benchmarks/results/sgnex_validation.json"), "w"),
-              indent=2)
+    if not out:
+        raise ValueError("No validation tables")
+    _publish(os.path.join(_REPO, "benchmarks/results/sgnex_validation.json"), res)
     return res
+
+
+def _check_surface(s):
+    events = s["events"]
+    keys = [e["event_id"] for e in events]
+    if ((s["cond_ctrl"], s["cond_treat"]) != (COND1, COND2)
+            or len(events) != s["n"] or not events or not all(keys)
+            or len(keys) != len(set(keys))
+            or Counter(e["event_type"] for e in events) != Counter(s["by_type"])):
+        raise ValueError("Wrong contrast or inconsistent event IDs and counts")
+    for e in events:
+        if not (-1 <= e["braid_dpsi"] <= 1 and -1 <= e["lr_dpsi"] <= 1
+                and 0 < e["support"] < np.inf):
+            raise ValueError("Invalid SG-NEx measurement")
 
 
 def stage_surface() -> dict:
@@ -277,8 +329,10 @@ def stage_surface() -> dict:
     surface = {"cond_ctrl": COND1, "cond_treat": COND2, "n": len(flat),
                "braid_vs_rmats_corr": corr,
                "by_type": {k: len(v) for k, v in data.items()}, "events": flat}
-    os.makedirs(os.path.dirname(SURFACE), exist_ok=True)
-    json.dump(surface, open(SURFACE, "w"), indent=2)
+    _check_surface(surface)
+    if not np.isfinite(corr):
+        surface["braid_vs_rmats_corr"] = None
+    _publish(SURFACE, surface)
     print(f"surface: {len(flat)} events  braid/rmats corr {corr:.3f}  "
           f"by_type { {k: len(v) for k, v in data.items()} }")
     return surface
@@ -290,14 +344,15 @@ def stage_analyze() -> dict:
     from head_to_head_coverage import (  # noqa: E402
         conformal_crossfit, conformal_crossfit_grouped, interval_score)
 
-    s = json.load(open(SURFACE))
+    with open(SURFACE) as fh:
+        s = json.load(fh)
+    _check_surface(s)
     ev = s["events"]
     pts = np.array([e["braid_dpsi"] for e in ev])
     tru = np.array([e["lr_dpsi"] for e in ev])
     sup = np.array([e["support"] for e in ev])
     et = np.array([e["event_type"] for e in ev])
-    if pts.std() > 0 and np.corrcoef(pts, tru)[0, 1] < 0:
-        pts = -pts
+    # Both contrasts are COND1 minus COND2, specified before outcome evaluation.
     n = pts.size
     sb = assign_support_bins(sup).astype(str)
     comp = np.array([f"{e}|{b}" for e, b in zip(et, sb, strict=True)])  # event-type x support composite
@@ -326,12 +381,12 @@ def stage_analyze() -> dict:
         res[name] = {"by_type": bins, "max_abs_gap": max(gaps) if gaps else None,
                      "pooled_interval_score": isc, "mean_width": float((hi - lo).mean()),
                      "n_types_excluding_0.95": sum(b["excludes_0.95"] for b in bins.values())}
-    json.dump(res, open(EVAL, "w"), indent=2)
+    _publish(EVAL, res)
     for name in bands:
         r = res[name]
-        covs = " ".join(f"{r['by_type'][t]['coverage']:.3f}" for t in ("SE", "A3SS", "A5SS"))
-        print(f"{name:<22} max_gap={r['max_abs_gap']:.4f} iscore={r['pooled_interval_score']:.4f} "
-              f"meanW={r['mean_width']:.4f}  SE/A3SS/A5SS={covs}  "
+        covs = " ".join(f"{r['by_type'][t]['coverage']:.3f}" for t in r["by_type"])
+        print(f"{name:<22} max_gap={r['max_abs_gap']} iscore={r['pooled_interval_score']:.4f} "
+              f"meanW={r['mean_width']:.4f}  by_type={covs}  "
               f"CI-excl-0.95={r['n_types_excluding_0.95']}")
     return res
 

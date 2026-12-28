@@ -53,7 +53,7 @@ BIN_ORDER = ["<20", "20-49", "50-99", "100-249", "250+"]
 
 
 def _load() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    tra2 = H.load_targets(
+    tra2 = H.measured_targets(
         os.path.join(DB, "GSE59335", "targets", "validated_events.tsv"),
         os.path.join(DB, "GSE59335", "targets", "failed_events.tsv"))
     circ = H.load_circadian_targets(

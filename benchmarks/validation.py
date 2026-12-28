@@ -44,9 +44,14 @@ def metrics(y, lo, hi):
 def folds(d, mode, seed=0):
     """Study or gene blocking keeps every block together. IDs are never used to fit."""
     if mode == "held_study":
+        if d.study.isna().any() or set(d.study) != set(STUDIES):
+            raise ValueError("Missing or unknown study")
         return [np.flatnonzero(d.study.to_numpy() == s) for s in STUDIES]
     if mode == "held_gene":
-        block = pd.factorize(d.study + "|" + d.gene)[0]
+        keys = d[["study", "gene"]]
+        if keys.empty or keys.isna().any().any() or keys.eq("").any().any():
+            raise ValueError("Missing study or gene group")
+        block = pd.factorize(pd.MultiIndex.from_frame(keys))[0]
         return [
             np.flatnonzero(np.isin(block, f))
             for f in np.array_split(np.random.default_rng(seed).permutation(max(block) + 1), 5)
@@ -85,6 +90,10 @@ def crossfit(point, y, groups):
 
 
 def attach(d, b):
+    for frame in (d, b):
+        keys = frame[["id", "digest"]]
+        if keys.empty or keys.isna().any().any() or keys.eq("").any().any():
+            raise ValueError("Missing id or digest")
     if (
         not d.id.is_unique
         or not b.id.is_unique

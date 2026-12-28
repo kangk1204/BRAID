@@ -24,7 +24,6 @@ residual Mondrian conformal interval. All coverages reported with Wilson 95% CIs
 """
 from __future__ import annotations
 
-import csv
 import math
 import os
 import sys
@@ -52,45 +51,19 @@ def wilson(k: int, n: int, z: float = Z95) -> tuple[float, float, float]:
 
 
 def load_majiq(tsv: str) -> list[dict]:
-    with open(tsv) as f:
-        lines = [ln for ln in f if not ln.startswith("#")]
-    return list(csv.DictReader(lines, delimiter="\t"))
+    return H.load_majiq_rows(tsv)
 
 
-def load_real_betas(intervals_tsv: str, truth_tsv: str):
-    """Real betAS 95% intervals + truth, keyed by ev index (ev0..evN row order)."""
-    iv: dict[int, tuple[float, float, float]] = {}
-    with open(intervals_tsv) as f:
-        for r in csv.DictReader(f, delimiter="\t"):
-            i = int(r["key"][2:])
-            iv[i] = (float(r["low_0.95"]), float(r["high_0.95"]), float(r["dpsi_mean"]))
-    tru: dict[int, float] = {}
-    with open(truth_tsv) as f:
-        for r in csv.DictReader(f, delimiter="\t"):
-            tru[int(r["key"][2:])] = float(r["truth"])
-    return iv, tru
+def load_real_betas(intervals_tsv: str, truth_tsv: str, digests=None):
+    records = H.bound_betas(intervals_tsv, digests, truth_tsv)
+    iv = {i: (float(r["low_0.95"]), float(r["high_0.95"]), float(r["dpsi_mean"]))
+          for i, r in enumerate(records)}
+    return iv, {i: float(r["truth"]) for i, r in enumerate(records)}
 
 
-def majiq_interval_for(target, maj_rows: list[dict]) -> tuple[float, float, float] | None:
-    """Return (center, low, high) MAJIQ 95% credible interval for a cassette exon.
-
-    center oriented KD - control; None if no covered inclusion junction is found.
-    """
-    es, ee = target.exon_start, target.exon_end
-    chrom = target.chrom
-    best = None
-    best_cov = -1.0
-    for m in maj_rows:
-        if H._norm_chrom(m["seqid"]) != chrom:
-            continue
-        # inclusion junction: a neighbour-anchored LSV whose OTHER exon is the cassette
-        if (abs(int(m["other_exon_start"]) - es) <= COORD_TOL
-                and abs(int(m["other_exon_end"]) - ee) <= COORD_TOL):
-            cov = float(m["KD_raw_coverage"]) + float(m["CTRL_raw_coverage"])
-            if cov > best_cov:
-                best_cov = cov
-                best = m
-    if best is None or best_cov <= 0:
+def majiq_interval_for(target, maj_rows: list[dict], *, event=None) -> tuple[float, float, float] | None:
+    best = H.select_majiq(target, None, "exon", maj_rows, "KD", "CTRL", event=event)
+    if best is None:
         return None
     center = float(best["KD_raw_psi_mean"]) - float(best["CTRL_raw_psi_mean"])
     half = Z95 * float(best["dpsi_std"])
@@ -107,10 +80,10 @@ def main() -> None:
     betas_truth = "benchmarks/headtohead/tra2_betas_truth.tsv"
     alpha = 0.05
 
-    targets = H.load_targets(validated, failed)
+    targets = H.measured_targets(validated, failed)
     events = H.parse_se_table(rmats_se)
     maj_rows = load_majiq(majiq_tsv)
-    real_iv, real_tru = load_real_betas(betas_iv, betas_truth)
+    real_iv, real_tru = load_real_betas(betas_iv, betas_truth, H.expected_digests(events, targets, True))
     rng = np.random.default_rng(7)
 
     # Per-event records for events matched by BOTH rMATS (betAS/BRAID) AND MAJIQ.
@@ -123,7 +96,7 @@ def main() -> None:
     ev_idx = -1                         # mirrors export_for_betas ordering (ev0..evN)
     for t in targets:
         ev = H.match_event(t, events)
-        mi = majiq_interval_for(t, maj_rows)
+        mi = majiq_interval_for(t, maj_rows, event=ev)
         if mi is not None:
             n_majiq += 1
         if ev is None:
@@ -133,11 +106,9 @@ def main() -> None:
             continue
         ev_idx += 1                     # this event has a real-betAS ev key
         n_rmats += 1
-        if mi is None or ev_idx not in real_iv:
-            continue
-        # Alignment guard: the real-betAS row's truth must equal this target's truth.
-        if abs(real_tru.get(ev_idx, 1e9) - t.dpsi_rtpcr) > 1e-3:
-            align_err += 1
+        if not abs(real_tru[ev_idx] - t.dpsi_rtpcr) <= 5.01e-6:
+            raise ValueError(f"betAS outcome disagrees at {ev_idx}")
+        if mi is None:
             continue
         m, std, _lo, _hi = H.beta_interval(ec, alpha, 0.5, rng)
         rlo, rhi, _rm = real_iv[ev_idx]

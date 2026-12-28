@@ -97,7 +97,7 @@ def main():
     os.chdir(os.path.dirname(os.path.dirname(_HERE)))
     specs = [
         ("data/public_benchmarks/GSE59335/rmats/SE.MATS.JC.txt",
-         H.load_targets("data/public_benchmarks/GSE59335/targets/validated_events.tsv",
+         H.measured_targets("data/public_benchmarks/GSE59335/targets/validated_events.tsv",
                         "data/public_benchmarks/GSE59335/targets/failed_events.tsv")),
         ("data/public_benchmarks/GSE54651/rmats/SE.MATS.JC.txt",
          H.load_circadian_targets(

@@ -14,6 +14,8 @@ Writes two TSVs consumed by ``run_betas.R``:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+from pathlib import Path
 import csv
 import os
 import sys
@@ -27,7 +29,9 @@ from head_to_head_coverage import (  # noqa: E402
     load_targets,
     match_event,
     parse_se_table,
+    source_digest,
 )
+from braid.atomic import protect_inputs, stage_files  # noqa: E402
 
 
 def _norm_rep(ijc: int, sjc: int, inc_fl: float, skip_fl: float) -> tuple[float, float]:
@@ -46,6 +50,11 @@ def main() -> None:
     ap.add_argument("--out-truth", required=True)
     args = ap.parse_args()
 
+    counts_path, truth_path = Path(args.out_counts), Path(args.out_truth)
+    inputs = [args.rmats_se, args.validated, args.failed, args.circadian_tsv]
+    protect_inputs(counts_path, inputs + [truth_path])
+    protect_inputs(truth_path, inputs)
+
     events = parse_se_table(args.rmats_se)
     if args.circadian_tsv:
         targets = load_circadian_targets(args.circadian_tsv)
@@ -61,9 +70,9 @@ def main() -> None:
             continue
         # per-replicate normalized effective counts
         c_inc = [_norm_rep(i, s, ev.inc_form_len, ev.skip_form_len)
-                 for i, s in zip(ev.ijc1, ev.sjc1)]
+                 for i, s in zip(ev.ijc1, ev.sjc1, strict=True)]
         t_inc = [_norm_rep(i, s, ev.inc_form_len, ev.skip_form_len)
-                 for i, s in zip(ev.ijc2, ev.sjc2)]
+                 for i, s in zip(ev.ijc2, ev.sjc2, strict=True)]
         # orient: ctrl = RT-PCR minuend
         if args.swap_groups:
             ctrl_reps, treat_reps = t_inc, c_inc
@@ -74,23 +83,33 @@ def main() -> None:
         treat_tot = sum(a + b for a, b in treat_reps)
         if ctrl_tot < 1 or treat_tot < 1:
             continue
+        digest = source_digest(ev, args.swap_groups)
         key = f"ev{idx}"
         idx += 1
+        first = len(counts_rows)
         for rep, (inc, exc) in enumerate(ctrl_reps):
-            counts_rows.append((key, "ctrl", rep, f"{inc:.4f}", f"{exc:.4f}"))
+            counts_rows.append((key, "ctrl", rep, f"{inc:.4f}", f"{exc:.4f}", digest))
         for rep, (inc, exc) in enumerate(treat_reps):
-            counts_rows.append((key, "treat", rep, f"{inc:.4f}", f"{exc:.4f}"))
+            counts_rows.append((key, "treat", rep, f"{inc:.4f}", f"{exc:.4f}", digest))
+        # A carried event digest alone cannot identify a changed number in the TSV.
+        values = "|".join(f"{a}:{r}:{i}:{s}" for _, a, r, i, s, _ in counts_rows[first:])
         truth_rows.append((key, f"{t.dpsi_rtpcr:.5f}",
-                           "1" if t.is_positive else "0", f"{support:.0f}"))
+                           "1" if t.is_positive else "0", f"{support:.0f}", digest, values))
 
-    with open(args.out_counts, "w", newline="") as f:
-        w = csv.writer(f, delimiter="\t")
-        w.writerow(["key", "group", "rep", "inc", "exc"])
-        w.writerows(counts_rows)
-    with open(args.out_truth, "w", newline="") as f:
-        w = csv.writer(f, delimiter="\t")
-        w.writerow(["key", "truth", "is_positive", "support"])
-        w.writerows(truth_rows)
+    if not truth_rows:
+        raise ValueError("No matched events with support in both groups")
+    with ExitStack() as stack:
+        parents = {p.parent.resolve() for p in (counts_path, truth_path)}
+        staged = {p: stack.enter_context(stage_files(p)) for p in sorted(parents)}
+        for path, header, rows in (
+            (counts_path, ["key", "group", "rep", "inc", "exc", "source_sha256"], counts_rows),
+            (truth_path, ["key", "truth", "is_positive", "support", "source_sha256",
+                          "replicate_values"], truth_rows),
+        ):
+            with (staged[path.parent.resolve()] / path.name).open("w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f, delimiter="\t")
+                w.writerow(header)
+                w.writerows(rows)
     print(f"exported {len(truth_rows)} events, {len(counts_rows)} count rows")
     print(f"  counts -> {args.out_counts}")
     print(f"  truth  -> {args.out_truth}")

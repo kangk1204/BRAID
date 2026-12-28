@@ -146,8 +146,23 @@ def _sort_by_orders(df: pd.DataFrame, specs: list[tuple[str, list[str]]]) -> pd.
     return out.reset_index(drop=True)
 
 
+def _read_figure_sheet(sheet):
+    manifest = F2_SOURCE.with_name("f2_manifest.json")
+    if not manifest.is_file():
+        raise ValueError("Missing Figure 2 provenance. Rebuild the benchmark and figure.")
+    check = json.loads(manifest.read_text(encoding="utf-8"))["validation"]
+    def verify():
+        if (check.get("comparison_sha256") != _sha256(HEADTOHEAD_JSON)
+                or check["file_hashes"].get(_rel(F2_SOURCE)) != _sha256(F2_SOURCE)):
+            raise ValueError("Figure workbook and comparison hashes differ")
+    verify()
+    result = pd.read_excel(F2_SOURCE, sheet_name=sheet)
+    verify()
+    return result
+
+
 def build_table_1() -> pd.DataFrame:
-    pooled = pd.read_excel(F2_SOURCE, sheet_name="panel_BC_pooled")
+    pooled = _read_figure_sheet("panel_BC_pooled")
     pooled = _ordered(pooled, "method", METHOD_ORDER)
     rows = []
     for _, row in pooled.iterrows():
@@ -168,7 +183,7 @@ def build_table_1() -> pd.DataFrame:
 
 
 def build_supp_table_1() -> pd.DataFrame:
-    stratified = pd.read_excel(F2_SOURCE, sheet_name="panel_A_coverage")
+    stratified = _read_figure_sheet("panel_A_coverage")
     stratified = stratified[stratified["dataset"].isin(DATASET_ORDER)]
     stratified = _sort_by_orders(
         stratified, [("dataset", DATASET_ORDER), ("method", METHOD_ORDER)]
@@ -223,13 +238,14 @@ def build_table_2() -> tuple[pd.DataFrame, dict[str, Any]]:
 
 def build_supp_table_2() -> pd.DataFrame:
     alpha = 0.05
-    tra2_targets = H.load_targets(str(TRA2_VALIDATED), str(TRA2_FAILED))
+    tra2_targets = H.measured_targets(str(TRA2_VALIDATED), str(TRA2_FAILED))
     circ_targets = H.load_circadian_targets(str(CIRC_TSV))
+    ids_a, ids_b = [], []
     pt_tra2, tr_tra2, sup_tra2 = CDT.build_arrays(
-        str(TRA2_SE), tra2_targets, swap_groups=True
+        str(TRA2_SE), tra2_targets, swap_groups=True, digests=ids_a
     )
     pt_circ, tr_circ, sup_circ = CDT.build_arrays(
-        str(CIRC_SE), circ_targets, swap_groups=True
+        str(CIRC_SE), circ_targets, swap_groups=True, digests=ids_b
     )
 
     rows = []
@@ -249,7 +265,7 @@ def build_supp_table_2() -> pd.DataFrame:
             "source": "benchmarks/headtohead/cross_dataset_transfer.py",
         }
     )
-    cov, width = CDT.betas_baseline(str(CIRC_BETAS), tr_circ)
+    cov, width = CDT.betas_baseline(str(CIRC_BETAS), tr_circ, digests=ids_b)
     rows.append(
         {
             "fit_dataset": "None",
@@ -280,7 +296,7 @@ def build_supp_table_2() -> pd.DataFrame:
             "source": "benchmarks/headtohead/cross_dataset_transfer.py",
         }
     )
-    cov, width = CDT.betas_baseline(str(TRA2_BETAS), tr_tra2)
+    cov, width = CDT.betas_baseline(str(TRA2_BETAS), tr_tra2, digests=ids_a)
     rows.append(
         {
             "fit_dataset": "None",
