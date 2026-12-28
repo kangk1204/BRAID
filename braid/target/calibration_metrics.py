@@ -23,19 +23,18 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from braid.target._alignment import check_clip, checked_bounds, numeric
+
 
 def empirical_coverage(low: np.ndarray, high: np.ndarray, truth: np.ndarray) -> float:
-    low = np.asarray(low, dtype=float)
-    high = np.asarray(high, dtype=float)
-    truth = np.asarray(truth, dtype=float)
+    low, high, truth = checked_bounds(low, high, truth)
     if low.size == 0:
         return float("nan")
     return float(np.mean((truth >= low) & (truth <= high)))
 
 
 def mean_width(low: np.ndarray, high: np.ndarray) -> float:
-    low = np.asarray(low, dtype=float)
-    high = np.asarray(high, dtype=float)
+    low, high = checked_bounds(low, high)
     if low.size == 0:
         return float("nan")
     return float(np.mean(high - low))
@@ -57,9 +56,7 @@ def interval_score(
     """
     if not 0.0 < alpha < 1.0:
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")
-    low = np.asarray(low, dtype=float)
-    high = np.asarray(high, dtype=float)
-    truth = np.asarray(truth, dtype=float)
+    low, high, truth = checked_bounds(low, high, truth)
     if low.size == 0:
         return float("nan")
     width = high - low
@@ -81,9 +78,10 @@ def estimate_centered_coverage(
     over this value is attributable to interval *shape/calibration*, not to the
     estimate being informative.
     """
-    estimate = np.asarray(estimate, dtype=float)
-    width = np.asarray(width, dtype=float)
-    truth = np.asarray(truth, dtype=float)
+    check_clip(clip)
+    estimate, width, truth = numeric(estimate, width, truth)
+    if (width < 0).any():
+        raise ValueError("Negative width")
     if estimate.size == 0:
         return float("nan")
     low = np.clip(estimate - width / 2.0, clip[0], clip[1])
@@ -104,8 +102,10 @@ def random_centered_coverage(
     actual observed truth values, isolating the contribution of *centring on the
     estimate* (compare with :func:`estimate_centered_coverage`).
     """
-    width = np.asarray(width, dtype=float)
-    truth = np.asarray(truth, dtype=float)
+    check_clip(clip)
+    width, truth = numeric(width, truth)
+    if (width < 0).any():
+        raise ValueError("Negative width")
     if width.size == 0:
         return float("nan")
     rng = np.random.default_rng(seed)
@@ -145,10 +145,7 @@ def sharpness_report(
     seed: int = 42,
 ) -> SharpnessReport:
     """Full deconfounded calibration/sharpness report for a set of intervals."""
-    low = np.asarray(low, dtype=float)
-    high = np.asarray(high, dtype=float)
-    estimate = np.asarray(estimate, dtype=float)
-    truth = np.asarray(truth, dtype=float)
+    low, high, estimate, truth = checked_bounds(low, high, estimate, truth)
     width = high - low
     return SharpnessReport(
         n=int(low.size),

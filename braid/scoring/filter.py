@@ -210,8 +210,10 @@ class TranscriptFilter:
 
         if scores.shape != (n,):
             raise ValueError(
-                f"scores length {scores.shape[0]} != transcripts length {n}"
+                f"scores length/shape {scores.shape} != transcripts length {n}"
             )
+        if not np.isfinite(scores).all():
+            raise ValueError("Non-finite scores cannot be used for transcript filtering")
         if len(features_list) != n:
             raise ValueError(
                 f"features_list length {len(features_list)} != transcripts length {n}"

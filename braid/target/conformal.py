@@ -26,11 +26,15 @@ Lei et al., JASA (2018), "Distribution-Free Predictive Inference for Regression"
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from braid.target._alignment import aligned, check_clip, checked_bounds, numeric
 
 _EPS = 1e-9
 
@@ -45,12 +49,14 @@ def conformal_quantile(scores: np.ndarray, alpha: float) -> float:
     """
     if not 0.0 < alpha < 1.0:
         raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    aligned(scores)
     scores = np.asarray(scores, dtype=float)
     scores = scores[np.isfinite(scores)]
     n = scores.size
     if n == 0:
         return float("inf")
-    rank = int(np.ceil((n + 1) * (1.0 - alpha)))
+    # Take the exact ceiling of the supplied decimal, including at integer ranks.
+    rank = math.ceil((n + 1) * (1 - Fraction(str(alpha))))
     if rank > n:
         return float("inf")
     # rank-th smallest (1-indexed) == index rank-1 of the sorted scores
@@ -63,9 +69,7 @@ def nonconformity_scores(
     scale: np.ndarray,
 ) -> np.ndarray:
     """Standardized absolute residuals ``|truth - estimate| / max(scale, eps)``."""
-    estimates = np.asarray(estimates, dtype=float)
-    truth = np.asarray(truth, dtype=float)
-    scale = np.asarray(scale, dtype=float)
+    estimates, truth, scale = numeric(estimates, truth, scale)
     if not (estimates.shape == truth.shape == scale.shape):
         raise ValueError("estimates, truth, and scale must have the same shape")
     if np.any(scale < 0):
@@ -88,8 +92,8 @@ class ConformalIntervals:
         return self.high - self.low
 
     def covers(self, truth: np.ndarray) -> np.ndarray:
-        truth = np.asarray(truth, dtype=float)
-        return (truth >= self.low) & (truth <= self.high)
+        lo, hi, y = checked_bounds(self.low, self.high, truth)
+        return (y >= lo) & (y <= hi)
 
     def coverage(self, truth: np.ndarray) -> float:
         return float(np.mean(self.covers(truth)))
@@ -112,6 +116,8 @@ def split_conformal_intervals(
     Returns intervals with a finite-sample marginal coverage guarantee of
     >= 1 - alpha (under exchangeability of calibration and test events).
     """
+    check_clip(clip)
+    aligned(test_estimates, test_scale)
     scores = nonconformity_scores(cal_estimates, cal_truth, cal_scale)
     q = conformal_quantile(scores, alpha)
     raw_test_estimates = np.asarray(test_estimates, dtype=float)
@@ -151,8 +157,8 @@ class MondrianConformalIntervals:
         return self.high - self.low
 
     def coverage(self, truth: np.ndarray) -> float:
-        truth = np.asarray(truth, dtype=float)
-        return float(np.mean((truth >= self.low) & (truth <= self.high)))
+        lo, hi, y = checked_bounds(self.low, self.high, truth)
+        return float(np.mean((y >= lo) & (y <= hi)))
 
 
 def assign_support_bins(
@@ -203,6 +209,9 @@ def mondrian_conformal_intervals(
     to the pooled global quantile when ``fallback_to_global`` is set, preserving a
     finite (if looser) interval instead of an unbounded one.
     """
+    check_clip(clip)
+    aligned(cal_estimates, cal_truth, cal_scale, cal_bins)
+    aligned(test_estimates, test_scale, test_bins)
     cal_estimates = np.asarray(cal_estimates, dtype=float)
     cal_truth = np.asarray(cal_truth, dtype=float)
     cal_scale = np.asarray(cal_scale, dtype=float)
@@ -249,7 +258,7 @@ def mondrian_conformal_intervals(
     low = np.empty_like(test_estimates)
     high = np.empty_like(test_estimates)
     for i, b in enumerate(test_bins):
-        q_b = q_by_bin.get(str(b), global_q)
+        q_b = q_by_bin.get(str(b), global_q if fallback_to_global else np.inf)
         if not np.isfinite(q_b) and fallback_to_global:
             q_b = global_q
         half = q_b * (1.0 if invalid_test[i] else test_scale[i])
@@ -313,6 +322,7 @@ class ConformalCalibrator:
     # omitted at fit time and resolved by the q_for cascade below. Empty by default ->
     # behaviour identical to the event-type/support Mondrian calibrator. (artifact v2)
     q_by_group: dict[str, float] = field(default_factory=dict)
+    fallback_to_global: bool = True
 
     def check_applicability(
         self,
@@ -365,9 +375,11 @@ class ConformalCalibrator:
                                self.q_by_event_type.get(event_type)))
         candidates.append(self.q_by_bin.get(label))
         for q in candidates:
+            if q is not None and not np.isfinite(q) and not self.fallback_to_global:
+                return float("inf")
             if q is not None and np.isfinite(q):
                 return max(self.q_global, q) if self.scale_kind == "absolute_dpsi" else q
-        return self.q_global
+        return self.q_global if self.fallback_to_global else float("inf")
 
     def interval(
         self,
@@ -388,6 +400,7 @@ class ConformalCalibrator:
         the support/event-type/composite cascade and uses the pooled global quantile
         (the explicit "no support information" default).
         """
+        check_clip(clip)
         q = self.q_global if force_global else self.q_for(total_support, event_type)
         s = float(sigma)
         p = float(psi_hat)
@@ -428,6 +441,7 @@ class ConformalCalibrator:
         ``event_type`` selects a type-specific quantile when available (see
         :meth:`q_for`); ``force_global`` bypasses the cascade for the pooled global q.
         """
+        check_clip(clip)
         q = self.q_global if force_global else self.q_for(total_support, event_type)
         p = float(psi_hat)
         if (
@@ -443,6 +457,7 @@ class ConformalCalibrator:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            **({} if self.fallback_to_global else {"fallback_to_global": False}),
             "kind": "conformal_psi_calibrator",
             "version": 2,
             "alpha": float(self.alpha),
@@ -458,6 +473,8 @@ class ConformalCalibrator:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ConformalCalibrator":
+        if type(d.get("fallback_to_global", True)) is not bool:
+            raise ValueError("fallback_to_global must be a boolean")
         q_global = _q_from_json(d.get("q_global"))
         q_by_bin = {k: _q_from_json(v) for k, v in dict(d.get("q_by_bin", {})).items()}
         q_by_event_type = {
@@ -536,6 +553,7 @@ class ConformalCalibrator:
             },
             q_by_event_type=q_by_event_type,
             q_by_group=q_by_group,
+            fallback_to_global=d.get("fallback_to_global", True),
         )
 
     def to_json(self, path: str | Path) -> None:
@@ -588,9 +606,8 @@ def fit_conformal_calibrator(
     type is fit (Mondrian by event type); a type with a non-finite quantile falls back
     to the global one. These take precedence over support bins at lookup time.
     """
-    estimates = np.asarray(estimates, dtype=float)
-    truth = np.asarray(truth, dtype=float)
-    scale = np.asarray(scale, dtype=float)
+    aligned(estimates, truth, scale, support, event_types, group_labels)
+    estimates, truth, scale = numeric(estimates, truth, scale)
     support = np.asarray(support, dtype=float)
     if not (estimates.shape == truth.shape == scale.shape == support.shape):
         raise ValueError("estimates, truth, scale, and support must have the same shape")
@@ -645,6 +662,7 @@ def fit_conformal_calibrator(
         bin_edges=tuple(bin_edges),
         training_scope=training_scope,
         calibration_profile=profile,
+        fallback_to_global=fallback_to_global,
         q_by_event_type=q_by_event_type,
         q_by_group=q_by_group,
     )

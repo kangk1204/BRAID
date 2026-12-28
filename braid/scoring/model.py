@@ -270,6 +270,15 @@ class TranscriptScorer:
         )
         clf.fit(X, y)
 
+        # A row with no out-of-bag votes is not a class-0 prediction.
+        votes = np.asarray(clf.oob_decision_function_, dtype=float)
+        valid = np.isfinite(votes).all(axis=1) & (votes.sum(axis=1) > 0)
+        observed = y[valid]
+        balanced = None
+        if np.unique(observed).size == 2:
+            predicted = clf.classes_[np.argmax(votes[valid], axis=1)]
+            balanced = float(balanced_accuracy_score(observed, predicted))
+
         self._model = clf
         self._trained = True
         self._training_metadata = {
@@ -278,13 +287,17 @@ class TranscriptScorer:
             "n_negative": int(np.sum(y == 0)),
             "n_estimators": n_estimators,
             "max_depth": max_depth,
-            "oob_balanced_accuracy": float(clf.oob_score_),
+            "oob_balanced_accuracy": balanced,
+            "oob_n_valid": int(valid.sum()),
+            "oob_n_positive": int(np.count_nonzero(observed)),
+            "oob_n_negative": int(np.count_nonzero(observed == 0)),
             "trained_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "feature_names": list(self._feature_names),
         }
 
         logger.info(
-            "Training complete. OOB balanced accuracy: %.4f", clf.oob_score_,
+            "Training complete. OOB balanced accuracy %s on %d/%d samples",
+            "undefined" if balanced is None else f"{balanced:.4f}", int(valid.sum()), len(y),
         )
 
     # ------------------------------------------------------------------

@@ -616,6 +616,7 @@ def add_bootstrap_ci(
     sample: str = "sample_1",
     *,
     use_conformal: bool = True,
+    seed_mode: str = "stream",
     conformal_calibrator: ConformalCalibrator | None = None,
 ) -> list[PSIResult]:
     """Add BRAID bootstrap CI to rMATS events.
@@ -634,6 +635,10 @@ def add_bootstrap_ci(
     Returns:
         List of PSI results with bootstrap CI.
     """
+    from braid.target.psi_bootstrap import _validate_draws
+    if sample not in {"sample_1", "sample_2"}:
+        raise ValueError("Invalid rMATS sample")
+    _validate_draws(n_replicates, confidence_level, conformal_calibrator)
     if conformal_calibrator is None and use_conformal:
         from braid.target.conformal import load_default_conformal_calibrator
         try:
@@ -643,7 +648,9 @@ def add_bootstrap_ci(
                 "No default conformal calibrator (%s); using legacy intervals", exc
             )
 
-    rng = np.random.default_rng(seed)
+    _validate_draws(n_replicates, confidence_level, conformal_calibrator)
+    from braid.target._event_rng import event_seeds
+    next_seed = event_seeds(seed, seed_mode)
     results: list[PSIResult] = []
 
     for ev in events:
@@ -653,7 +660,7 @@ def add_bootstrap_ci(
             exc_count,
             n_replicates=n_replicates,
             confidence_level=confidence_level,
-            seed=int(rng.integers(0, 2**31)),
+            seed=next_seed(getattr(ev, "event_id", None)),
             event_type=ev.event_type,
             conformal_calibrator=conformal_calibrator,
             inc_form_len=ev.inc_form_len,

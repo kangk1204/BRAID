@@ -359,6 +359,30 @@ def classify_support_bin(total_support: float) -> str:
     return SUPPORT_BIN_LABELS[-1][2]
 
 
+def _validate_draws(n_replicates, confidence_level, calibrator=None):
+    if (isinstance(n_replicates, (bool, np.bool_))
+            or not isinstance(n_replicates, (int, np.integer)) or n_replicates < 2):
+        raise ValueError("n_replicates must be >= 2 for uncertainty estimation")
+    if not 0. < confidence_level < 1.:
+        raise ValueError("confidence_level must be in (0, 1)")
+    if calibrator is not None:
+        from braid.target.conformal import require_scale_kind
+        require_scale_kind(calibrator, "posterior_std", "single-group PSI")
+        if not np.isclose(1-calibrator.alpha, confidence_level, rtol=0, atol=1e-12):
+            raise ValueError("confidence_level does not match fitted calibrator")
+
+
+def _validate_model(model, schedule_mode, base_scale, calibration_schedule):
+    if model not in {"poisson", "overdispersed"}:
+        raise ValueError(f"Unknown uncertainty model {model!r}")
+    if schedule_mode not in {"native", "legacy", "fixed"}:
+        raise ValueError(f"Unknown scale schedule {schedule_mode!r}")
+    if base_scale is not None and not 0 < base_scale < np.inf:
+        raise ValueError("base_scale must be positive and finite")
+    if calibration_schedule is not None:
+        _resolve_native_calibration_schedule(calibration_schedule, base_scale=base_scale)
+
+
 def _default_native_calibration_schedule(
     *,
     base_scale: float | None = None,
@@ -395,7 +419,26 @@ def _resolve_native_calibration_schedule(
     base_scale: float | None = None,
 ) -> dict[str, Any]:
     """Normalize one optional native calibration override."""
-    schedule = _default_native_calibration_schedule(base_scale=base_scale)
+    if calibration_schedule is not None:
+        if not isinstance(calibration_schedule, dict):
+            raise ValueError("Expected a schedule mapping")
+        base_scale = calibration_schedule.get(
+            "base_scale", OVERDISPERSED_COUNT_SCALE if base_scale is None else base_scale
+        )
+        labels = {s[2] for s in SUPPORT_BIN_LABELS}
+        for field, mapping in calibration_schedule.items():
+            if field.endswith("_by_bin"):
+                if not isinstance(mapping, dict) or not mapping.keys() <= labels:
+                    raise ValueError(f"Invalid support bin in {field}")
+                for v in mapping.values():
+                    if (not 0 <= float(v) < np.inf or
+                            (field in {"scale_by_bin", "interval_inflation_by_bin",
+                                       "audit_interval_factor_by_bin"} and float(v) == 0)):
+                        raise ValueError(f"Invalid coefficient in {field}")
+    if base_scale is not None and not 0 < float(base_scale) < np.inf:
+        raise ValueError("base_scale must be positive and finite")
+    schedule = _default_native_calibration_schedule(
+        base_scale=None if base_scale is None else float(base_scale))
     if not calibration_schedule:
         return schedule
 
@@ -625,6 +668,7 @@ def effective_count_scale_metadata(
 ) -> dict[str, float | str | int]:
     """Return scale metadata for one posterior draw configuration."""
     scale = OVERDISPERSED_COUNT_SCALE if base_scale is None else base_scale
+    _validate_model("overdispersed", schedule_mode, scale, None)
     total = max(inclusion_count + exclusion_count, 0)
     support_bin = classify_support_bin(total)
 
@@ -633,6 +677,7 @@ def effective_count_scale_metadata(
             calibration_schedule,
             base_scale=scale,
         )
+        scale = calibration["base_scale"]
         scale_by_bin = calibration["scale_by_bin"]
         audit_by_bin = calibration["audit_interval_factor_by_bin"]
         effective_scale = float(scale_by_bin[support_bin])
@@ -824,7 +869,9 @@ def sample_psi_posterior(
     calibration_schedule: dict[str, Any] | None = None,
 ) -> np.ndarray:
     """Draw posterior PSI samples for one event."""
-    if n_replicates < 1:
+    _validate_model(model, schedule_mode, base_scale, calibration_schedule)
+    if (not isinstance(n_replicates, (int, np.integer))
+            or isinstance(n_replicates, (bool, np.bool_)) or n_replicates < 1):
         raise ValueError(f"n_replicates must be >= 1, got {n_replicates}")
     if model not in {"poisson", "overdispersed"}:
         raise ValueError(f"Unknown uncertainty model {model!r}")
@@ -896,14 +943,8 @@ def bootstrap_psi(
     inflation schedule. Both default to 1.0 (identity), so callers that omit them
     are byte-for-byte unchanged.
     """
-    if not 0.0 < confidence_level < 1.0:
-        raise ValueError(
-            f"confidence_level must be in (0, 1), got {confidence_level}"
-        )
-    if n_replicates < 1:
-        raise ValueError(f"n_replicates must be >= 1, got {n_replicates}")
-    if model not in {"poisson", "overdispersed"}:
-        raise ValueError(f"Unknown uncertainty model {model!r}")
+    _validate_draws(n_replicates, confidence_level, conformal_calibrator)
+    _validate_model(model, schedule_mode, base_scale, calibration_schedule)
     if not (0 <= inclusion_count < np.inf and 0 <= exclusion_count < np.inf):
         raise ValueError(
             "inclusion_count and exclusion_count must be non-negative, got "
@@ -1435,6 +1476,10 @@ def compute_psi_from_junctions(
     conformal_calibrator: ConformalCalibrator | None = None,
 ) -> list[PSIResult]:
     """Compute PSI + CI for local AS events using BRAID v2 inference."""
+    _validate_draws(n_replicates, confidence_level, conformal_calibrator)
+    _validate_model(uncertainty_model, schedule_mode, None, calibration_schedule)
+    if event_source not in {"hybrid", "annotation", "denovo"}:
+        raise ValueError("Invalid event source")
     config = BRAIDConfig(
         n_replicates=n_replicates,
         confidence_level=confidence_level,
